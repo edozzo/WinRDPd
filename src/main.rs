@@ -10,6 +10,7 @@ mod capture;
 mod clipboard;
 mod console;
 mod display;
+mod form;
 #[cfg_attr(not(test), expect(dead_code, reason = "the login library reads"))]
 mod handover;
 mod input;
@@ -39,6 +40,8 @@ use window::Closed;
 /// Microsoft listener.
 const ADDRESS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3390);
 
+const USAGE: &str = "usage: winrdpd [serve | install [without-nla] | uninstall]";
+
 fn main() -> Result<(), Box<dyn Error>> {
     match std::env::args().nth(1).as_deref() {
         None => {
@@ -47,7 +50,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("serve") => serve(),
         Some("install") => {
-            service::install::install()?;
+            let mode = match std::env::args().nth(2).as_deref() {
+                None => service::Mode::Nla,
+                Some(service::WITHOUT_NLA) => service::Mode::WithoutNla,
+                Some(_) => return Err(USAGE.into()),
+            };
+            service::install::install(mode)?;
             println!("address: {ADDRESS}");
             println!(
                 "Log in with a Windows account that is an administrator or a remote desktop user."
@@ -77,7 +85,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             log_panics();
             session::run()
         }
-        Some(_) => Err("usage: winrdpd [serve | install | uninstall]".into()),
+        Some(_) => Err(USAGE.into()),
     }
 }
 

@@ -21,7 +21,11 @@ pub trait Message: Sized {
 /// From the service to the network process.
 pub enum ToNetwork {
     /// Always the first message.
-    Settings { certificate: Vec<u8>, key: Vec<u8> },
+    Settings {
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+        with_nla: bool,
+    },
     /// Answers the login with the same number. The console follows if it was admitted.
     Answer { login: u32, admitted: bool },
     /// The client must leave.
@@ -191,10 +195,15 @@ impl Message for ToNetwork {
 
     fn encode(&self, output: &mut Vec<u8>) {
         match self {
-            Self::Settings { certificate, key } => {
+            Self::Settings {
+                certificate,
+                key,
+                with_nla,
+            } => {
                 output.push(0);
                 put_bytes(output, certificate);
                 put_bytes(output, key);
+                output.push((*with_nla).into());
             }
             Self::Console { read, write } => put_pipes(output, 1, *read, *write),
             Self::Session { read, write } => put_pipes(output, 4, *read, *write),
@@ -212,6 +221,7 @@ impl Message for ToNetwork {
             0 => Self::Settings {
                 certificate: input.bytes()?,
                 key: input.bytes()?,
+                with_nla: input.bool()?,
             },
             1 => Self::Console {
                 read: input.u64()?,
@@ -632,10 +642,16 @@ mod tests {
                 admitted: true
             }
         ));
-        let ToNetwork::Settings { certificate, key } = round_trip(&ToNetwork::Settings {
+        let ToNetwork::Settings {
+            certificate,
+            key,
+            with_nla: false,
+        } = round_trip(&ToNetwork::Settings {
             certificate: vec![1],
             key: vec![2, 3],
-        }) else {
+            with_nla: false,
+        })
+        else {
             panic!("other message")
         };
         assert_eq!((certificate, key), (vec![1], vec![2, 3]));

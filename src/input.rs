@@ -10,6 +10,7 @@ use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ironrdp_server::{KeyboardEvent, MouseButton, MouseEvent, RdpServerInputHandler};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -64,6 +65,8 @@ struct State {
     session: Option<(Permission, Size)>,
     held: BTreeSet<Held>,
     output: Output,
+    /// Takes the input instead of the output, also after its receiver is gone.
+    diverted: Option<mpsc::UnboundedSender<Action>>,
 }
 
 /// Input passes until this is dropped or the permission ends.
@@ -78,7 +81,22 @@ impl Control {
             session: None,
             held: BTreeSet::new(),
             output: Box::new(output),
+            diverted: None,
         })))
+    }
+
+    /// Sends all input to the receiver, and none to the output, until it is restored.
+    pub fn divert(&self) -> mpsc::UnboundedReceiver<Action> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.state().diverted = Some(sender);
+        receiver
+    }
+
+    /// Sends input to the output again, but no release of a key that went down before.
+    pub fn restore(&self) {
+        let mut state = self.state();
+        state.held.clear();
+        state.diverted = None;
     }
 
     /// Must run inside a Tokio runtime.
@@ -111,6 +129,16 @@ impl Drop for Session {
 }
 
 impl State {
+    fn put(&mut self, actions: &[Action]) {
+        if let Some(diverted) = &self.diverted {
+            for action in actions {
+                let _ = diverted.send(*action);
+            }
+        } else {
+            (self.output)(actions);
+        }
+    }
+
     /// Releases everything, so that no key stays down after the viewer left.
     fn end(&mut self) {
         self.session = None;
@@ -123,7 +151,7 @@ impl State {
             .map(Action::Up)
             .collect();
         if !releases.is_empty() {
-            (self.output)(&releases);
+            self.put(&releases);
         }
     }
 
@@ -146,7 +174,7 @@ impl State {
         }
         // Otherwise the local user may be the one who holds it.
         if !actions.is_empty() {
-            (self.output)(&actions);
+            self.put(&actions);
         }
     }
 }
@@ -232,12 +260,12 @@ impl RdpServerInputHandler for Control {
             MouseEvent::VerticalScroll { value } => Action::Wheel(value.into()),
             MouseEvent::HorizontalScroll { value } => Action::HorizontalWheel(value.into()),
             MouseEvent::Scroll { x, y } => {
-                (state.output)(&[Action::HorizontalWheel(x), Action::Wheel(y)]);
+                state.put(&[Action::HorizontalWheel(x), Action::Wheel(y)]);
                 return;
             }
             _ => return,
         };
-        (state.output)(&[action]);
+        state.put(&[action]);
     }
 }
 

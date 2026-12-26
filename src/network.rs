@@ -37,7 +37,12 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
         let output = Arc::clone(&output);
         move |message| tell_service(&output, &FromNetwork::Log(ipc::shortened(message)))
     });
-    let ToNetwork::Settings { certificate, key } = ipc::receive(&mut input)? else {
+    let ToNetwork::Settings {
+        certificate,
+        key,
+        with_nla,
+    } = ipc::receive(&mut input)?
+    else {
         return Err("the service sent no settings".into());
     };
 
@@ -122,13 +127,14 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
         }
     });
     let identity = Identity { certificate, key };
+    let accounts = Arc::new(accounts);
+    let login = if with_nla {
+        Login::Windows(accounts)
+    } else {
+        Login::Form(accounts)
+    };
     Ok(server::run_with(
-        address,
-        Login::Windows(Arc::new(accounts)),
-        identity,
-        requests,
-        screen,
-        control,
+        address, login, identity, requests, screen, control,
     )?)
 }
 

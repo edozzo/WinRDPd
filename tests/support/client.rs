@@ -58,8 +58,27 @@ impl Client {
         password: &str,
         size: DesktopSize,
     ) -> ConnectorResult<Self> {
+        Self::connect_with(address, server_key, config(username, password, true, size)).await
+    }
+
+    /// Like [`Self::log_in`], for a server that asks after the connection.
+    #[allow(dead_code, reason = "not every test does without NLA")]
+    pub async fn connect_without_nla(
+        address: SocketAddr,
+        server_key: &[u8],
+        username: &str,
+        password: &str,
+        size: DesktopSize,
+    ) -> ConnectorResult<Self> {
+        Self::connect_with(address, server_key, config(username, password, false, size)).await
+    }
+
+    async fn connect_with(
+        address: SocketAddr,
+        server_key: &[u8],
+        config: Config,
+    ) -> ConnectorResult<Self> {
         let tcp = TcpStream::connect(address).await.unwrap();
-        let config = config(username, password, true, size);
         let clipboard = Arc::new(Mutex::new(ClientClipboard::default()));
         let sound = Arc::new(Mutex::new(Vec::new()));
         let mut connector = ClientConnector::new(config.clone(), tcp.local_addr().unwrap())

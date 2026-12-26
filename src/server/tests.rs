@@ -135,6 +135,10 @@ async fn wait_for_disconnect(client: &mut Client) {
 
 async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
     let password = disposable_password().unwrap();
+    with_login(Login::Password(password.clone()), password, scenario).await;
+}
+
+async fn with_login(login: Login, password: String, scenario: impl AsyncFnOnce(Lab)) {
     let (sender, requests) = std::sync::mpsc::channel();
     let captures = Arc::new(AtomicUsize::new(0));
     let (wanted, sizes) = std::sync::mpsc::channel();
@@ -169,7 +173,7 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
     let control = Control::new(move |new| log.lock().unwrap().extend_from_slice(new));
     let mut server = build(
         address,
-        Login::Password(password.clone()),
+        login,
         Identity::new().unwrap(),
         sender,
         screen,
@@ -340,7 +344,7 @@ async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
             frames: Some(frames),
             waiting: None,
         }),
-        capture: || unreachable!("already capturing"),
+        capture: |_| unreachable!("already capturing"),
         disconnect: None,
         resized: Resized::default(),
     };
@@ -504,6 +508,132 @@ async fn client_gets_an_answer_when_the_desktop_ends() {
         while !client.clipboard.lock().unwrap().offered.is_empty() {
             client.read().await.unwrap();
         }
+    })
+    .await;
+}
+
+struct OnePassword;
+
+#[async_trait::async_trait]
+impl Accounts for OnePassword {
+    async fn admit(&self, credentials: &Credentials) -> bool {
+        credentials.username == "anna" && credentials.password == "right"
+    }
+
+    fn left(&self) {}
+}
+
+async fn with_form(scenario: impl AsyncFnOnce(Lab)) {
+    with_login(Login::Form(Arc::new(OnePassword)), String::new(), scenario).await;
+}
+
+impl Lab {
+    async fn connect_without_nla(&self, password: &str) -> Option<Client> {
+        let size = DesktopSize {
+            width: 800,
+            height: 600,
+        };
+        Client::connect_without_nla(self.address, &self.public_key, "anna", password, size)
+            .await
+            .ok()
+    }
+}
+
+/// Types the text and presses Enter.
+async fn type_line(client: &mut Client, text: &str) {
+    let mut events: Vec<_> = text
+        .encode_utf16()
+        .map(|unit| FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), unit))
+        .collect();
+    for flags in [KeyboardFlags::empty(), KeyboardFlags::RELEASE] {
+        events.push(FastPathInputEvent::KeyboardEvent(flags, 0x1C));
+    }
+    for pdu in ironrdp_session::encode_fastpath_input(&events).unwrap() {
+        client.framed.write_all(&pdu).await.unwrap();
+    }
+}
+
+/// Reads until nothing new arrives for a moment.
+async fn settle(client: &mut Client) {
+    while let Ok(result) = timeout(Duration::from_millis(500), client.read()).await {
+        result.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn client_without_nla_sees_the_desktop_only_after_the_form() {
+    with_form(async |lab| {
+        let mut client = lab.connect_without_nla("").await.unwrap();
+        let _viewing = lab.admit().await;
+        settle(&mut client).await;
+        let form = client.image.data().to_vec();
+        assert!(form.chunks(4).any(|pixel| pixel != &form[..4]), "blank");
+
+        type_line(&mut client, "wrong").await;
+        settle(&mut client).await;
+        assert!(client.image.data() != form, "the form reports no failure");
+        // Neither an image of the desktop nor input to it.
+        assert_eq!(lab.captures(), 0);
+        assert!(lab.actions.lock().unwrap().is_empty());
+
+        type_line(&mut client, "right").await;
+        see_picture(&mut client).await;
+        assert_eq!(lab.captures(), 1);
+        type_line(&mut client, "").await;
+        let enter = Held::Key {
+            code: 0x1C,
+            extended: false,
+        };
+        while lab.actions.lock().unwrap().len() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *lab.actions.lock().unwrap(),
+            [Action::Down(enter), Action::Up(enter)]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn password_that_the_client_sends_skips_the_form() {
+    with_form(async |lab| {
+        let mut client = lab.connect_without_nla("right").await.unwrap();
+        let _viewing = lab.admit().await;
+        see_picture(&mut client).await;
+        type_line(&mut client, "").await;
+        while lab.actions.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn guessing_in_the_form_blocks_the_address() {
+    with_form(async |lab| {
+        for tries in [3, 2] {
+            let mut client = loop {
+                if let Some(client) = lab.connect_without_nla("").await {
+                    break client;
+                }
+                sleep(Duration::from_millis(50)).await;
+            };
+            let _viewing = lab.admit().await;
+            for _ in 0..tries {
+                settle(&mut client).await;
+                type_line(&mut client, "wrong").await;
+            }
+            if tries == 3 {
+                wait_for_disconnect(&mut client).await;
+            } else {
+                settle(&mut client).await;
+            }
+        }
+        // Time for the server to notice that the last client left.
+        sleep(Duration::from_millis(500)).await;
+        assert!(lab.connect_without_nla("right").await.is_none());
+        assert_eq!(lab.captures(), 0);
     })
     .await;
 }

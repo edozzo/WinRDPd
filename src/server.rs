@@ -1,6 +1,7 @@
 //! RDP server that requires NLA and sends the desktop until the local user stops it.
 
 mod clipboard;
+mod gate;
 mod sound;
 
 use std::error::Error;
@@ -35,6 +36,7 @@ use crate::log::log;
 use crate::pointer::{Pixels, Pointer};
 use crate::viewing::{Permission, Request};
 pub use clipboard::Clipboard;
+use gate::Gate;
 pub use sound::Sound;
 
 pub const USERNAME: &str = "winrdpd";
@@ -124,12 +126,14 @@ where
     result.map_err(|error: Box<dyn Error>| error.to_string())
 }
 
-/// Who may log in. Both ways need NLA.
+/// Who may log in.
 pub enum Login {
-    /// The user [`USERNAME`] with this password.
+    /// The user [`USERNAME`] with this password. Needs NLA.
     Password(String),
-    /// Windows accounts.
+    /// Windows accounts. Needs NLA.
     Windows(Arc<dyn Accounts>),
+    /// Windows accounts, without NLA. Clients that send no password get a login form.
+    Form(Arc<dyn Accounts>),
 }
 
 /// Decides about clients that Windows already authenticated.
@@ -226,9 +230,32 @@ where
     let resize = screen.resize.clone();
     let clipboard = screen.clipboard.clone();
     let sound = screen.sound.clone();
-    let mut rdp = RdpServer::builder()
-        .with_addr(address)
-        .with_hybrid(TlsAcceptor::from(Arc::new(tls)), public_key.clone())
+    let gate = match &login {
+        Login::Form(accounts) => Some(Gate::new(Arc::clone(accounts), control.clone())),
+        _ => None,
+    };
+    let screen = Screen {
+        capture: {
+            let (gate, capture) = (gate.clone(), screen.capture);
+            move |size: Size| match &gate {
+                Some(gate) => {
+                    gate.capture((size.0.get().into(), size.1.get().into()), capture.clone())
+                }
+                None => capture(),
+            }
+        },
+        size: screen.size,
+        resize: screen.resize,
+        clipboard: screen.clipboard,
+        sound: screen.sound,
+    };
+    let tls = TlsAcceptor::from(Arc::new(tls));
+    let builder = RdpServer::builder().with_addr(address);
+    let builder = match &login {
+        Login::Form(_) => builder.with_tls(tls),
+        _ => builder.with_hybrid(tls, public_key.clone()),
+    };
+    let mut rdp = builder
         .with_input_handler(control.clone())
         .with_display_handler(Display {
             screen,
@@ -254,9 +281,10 @@ where
             admitted: Arc::clone(&admitted),
             accounts: match &login {
                 Login::Password(_) => None,
-                Login::Windows(accounts) => Some(Arc::clone(accounts)),
+                Login::Windows(accounts) | Login::Form(accounts) => Some(Arc::clone(accounts)),
             },
             resize,
+            gate: gate.clone(),
         })))
         .build();
     disconnect.get_or_init(|| rdp.error_info_disconnect_handle());
@@ -271,6 +299,10 @@ where
         Login::Windows(accounts) => {
             rdp.set_credssp_backend(CredsspBackend::Windows);
             rdp.set_credential_validator(Some(Arc::new(Validator { accounts, admitted })));
+        }
+        Login::Form(_) => {
+            let gate = gate.ok_or("no login form")?;
+            rdp.set_credential_validator(Some(Arc::new(gate)));
         }
     }
     Ok(Server { rdp, public_key })
@@ -287,10 +319,19 @@ struct Connections {
     admitted: Arc<AtomicBool>,
     accounts: Option<Arc<dyn Accounts>>,
     resize: Option<Resize>,
+    /// Exists only without NLA.
+    gate: Option<Gate>,
 }
 
 impl ConnectionHandler for Connections {
     fn on_accept(&mut self, peer: SocketAddr) -> bool {
+        if let Some(gate) = self.gate.clone() {
+            // With NLA the login itself is refused, and the client learns why.
+            if self.logon_refusal(peer).is_some() {
+                return false;
+            }
+            gate.reset();
+        }
         self.peer.send_replace(Some(peer));
         self.tried = false;
         self.admitted.store(false, Ordering::Relaxed);
@@ -318,6 +359,9 @@ impl ConnectionHandler for Connections {
 
     /// Runs after the login, before the first image.
     fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        if let Some(gate) = &self.gate {
+            gate.set_keyboard_layout(info.keyboard_layout);
+        }
         if let Some(resize) = &self.resize {
             let size = info.client_desktop_size;
             resize(size.width.into(), size.height.into());
@@ -335,7 +379,14 @@ impl ConnectionHandler for Connections {
         if let Some(accounts) = &self.accounts {
             accounts.left();
         }
-        if self.admitted.load(Ordering::Relaxed) {
+        if let Some(gate) = &self.gate {
+            if gate.is_admitted() {
+                self.attempts.succeeded(peer.ip());
+            }
+            for _ in 0..gate.failures() {
+                self.attempts.failed(peer.ip(), Instant::now());
+            }
+        } else if self.admitted.load(Ordering::Relaxed) {
             self.attempts.succeeded(peer.ip());
         } else if self.tried {
             self.attempts.failed(peer.ip(), Instant::now());
@@ -370,7 +421,7 @@ struct Display<S, C> {
 impl<S, C> RdpServerDisplay for Display<S, C>
 where
     S: Fn() -> Result<(u32, u32), String> + Send,
-    C: Fn() -> mpsc::Receiver<Update> + Clone + Send + Sync + 'static,
+    C: Fn(Size) -> mpsc::Receiver<Update> + Clone + Send + Sync + 'static,
 {
     async fn size(&mut self) -> DesktopSize {
         // On failure the old size stays, and the next image corrects it.
@@ -490,7 +541,7 @@ impl Live {
     /// Returns the next update, or `None` when the viewer must leave. Cancel safe.
     async fn next<C>(&mut self, capture: &C) -> Option<Update>
     where
-        C: Fn() -> mpsc::Receiver<Update>,
+        C: Fn(Size) -> mpsc::Receiver<Update>,
     {
         if self.permission.is_valid()
             && let Some(frame) = self.waiting.take()
@@ -503,7 +554,7 @@ impl Live {
                 if !self.permission.granted().await {
                     return None;
                 }
-                self.frames.insert(capture())
+                self.frames.insert(capture(self.size))
             }
         };
         tokio::select! {
@@ -518,7 +569,7 @@ impl Live {
 #[async_trait::async_trait]
 impl<C> RdpServerDisplayUpdates for Updates<C>
 where
-    C: Fn() -> mpsc::Receiver<Update> + Send + Sync,
+    C: Fn(Size) -> mpsc::Receiver<Update> + Send + Sync,
 {
     /// The server drops this future whenever something else happens, then calls again.
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {

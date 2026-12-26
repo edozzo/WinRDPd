@@ -9,24 +9,25 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE};
 use windows::Win32::System::Services::{
-    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
-    SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
+    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+    ENUM_SERVICE_TYPE, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
+    SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_STOP,
+    SERVICE_ERROR, SERVICE_ERROR_NORMAL, SERVICE_NO_CHANGE, SERVICE_RUNNING, SERVICE_START_TYPE,
     SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
     StartServiceW,
 };
 use windows::core::{HSTRING, Result, w};
 
-use super::NAME;
 use super::files;
 use super::registration;
+use super::{Mode, NAME, WITHOUT_NLA};
 
 /// Must lie next to the program that installs.
 const LIBRARY: &str = "winrdpd_login.dll";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Installs the service or updates its program, and starts it.
-pub fn install() -> std::result::Result<(), Box<dyn Error>> {
+/// Installs the service or updates its program and mode, and starts it.
+pub fn install(mode: Mode) -> std::result::Result<(), Box<dyn Error>> {
     let directory = files::installation()?;
     let executable = directory.join("winrdpd.exe");
     let library = directory.join(LIBRARY);
@@ -51,8 +52,11 @@ pub fn install() -> std::result::Result<(), Box<dyn Error>> {
     files::ensure_identity(&directory)?;
     registration::add(&library)?;
     let service = match existing {
-        Some(service) => service,
-        None => manager.create(&executable)?,
+        Some(service) => {
+            service.set_command(&command(&executable, mode))?;
+            service
+        }
+        None => manager.create(&command(&executable, mode))?,
     };
     // SAFETY: the handle is open.
     unsafe { StartServiceW(service.0, None) }?;
@@ -86,6 +90,15 @@ fn retry<T>(action: impl Fn() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
+fn command(executable: &Path, mode: Mode) -> HSTRING {
+    // Quoted, because Windows would otherwise try C:\Program.exe first.
+    let command = format!("\"{}\" service", executable.display());
+    HSTRING::from(match mode {
+        Mode::Nla => command,
+        Mode::WithoutNla => format!("{command} {WITHOUT_NLA}"),
+    })
+}
+
 /// An open service or service manager.
 struct Handle(SC_HANDLE);
 
@@ -111,9 +124,7 @@ impl Handle {
         }
     }
 
-    fn create(&self, executable: &Path) -> Result<Self> {
-        // Quoted, because Windows would otherwise try C:\Program.exe first.
-        let command = HSTRING::from(format!("\"{}\" service", executable.display()));
+    fn create(&self, command: &HSTRING) -> Result<Self> {
         // SAFETY: the handle is open and every string is terminated. Without an account name the
         // service runs as SYSTEM.
         unsafe {
@@ -125,7 +136,7 @@ impl Handle {
                 SERVICE_WIN32_OWN_PROCESS,
                 SERVICE_AUTO_START,
                 SERVICE_ERROR_NORMAL,
-                &command,
+                command,
                 None,
                 None,
                 None,
@@ -134,6 +145,25 @@ impl Handle {
             )
         }
         .map(Self)
+    }
+
+    fn set_command(&self, command: &HSTRING) -> Result<()> {
+        // SAFETY: the handle is open and the command is terminated. Everything else stays.
+        unsafe {
+            ChangeServiceConfigW(
+                self.0,
+                ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE),
+                SERVICE_START_TYPE(SERVICE_NO_CHANGE),
+                SERVICE_ERROR(SERVICE_NO_CHANGE),
+                command,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
     }
 
     fn stop(&self) -> std::result::Result<(), Box<dyn Error>> {

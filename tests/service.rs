@@ -147,6 +147,44 @@ async fn run_dialog(client: &mut Client, text: &str) {
 }
 
 #[tokio::test]
+#[ignore = "needs a service that was installed with without-nla"]
+async fn login_form_leads_to_the_desktop() {
+    let account = |name| std::env::var(name).expect("set WINRDPD_USER and WINRDPD_PASSWORD");
+    let key = fs::read(Path::new(PRIVATE).join("key.der")).unwrap();
+    let key = KeyPair::try_from(key).unwrap();
+    let size = DesktopSize {
+        width: 1024,
+        height: 768,
+    };
+    let mut client = Client::connect_without_nla(
+        ([127, 0, 0, 1], 3390).into(),
+        key.public_key_raw(),
+        &account("WINRDPD_USER"),
+        "",
+        size,
+    )
+    .await
+    .unwrap();
+    let (form, _) = watch(&mut client, 2 * PAUSE).await;
+    let colors: std::collections::BTreeSet<_> = form.chunks(4).collect();
+    // The smooth edges of the letters have many colors.
+    println!("{} colors in the form", colors.len());
+    assert!(colors.len() > 20);
+
+    let events: Vec<_> = account("WINRDPD_PASSWORD")
+        .encode_utf16()
+        .map(|unit| FastPathInputEvent::UnicodeKeyboardEvent(NO_FLAGS, unit))
+        .collect();
+    for pdu in ironrdp_session::encode_fastpath_input(&events).unwrap() {
+        client.framed.write_all(&pdu).await.unwrap();
+    }
+    press(&mut client, &[(0x1C, NO_FLAGS)]).await;
+    let (desktop, updates) = watch(&mut client, LOGIN).await;
+    println!("{updates} updates after the login");
+    assert!(difference(&form, &desktop) > 0.5);
+}
+
+#[tokio::test]
 #[ignore = "needs the installed service and opens the Run dialog"]
 async fn text_is_copied_in_both_directions() {
     const TEXT: &str = "però 😀 winrdpd";

@@ -41,7 +41,15 @@ use offer::{Offer, Progress};
 use process::Child;
 use sessions::Access;
 
+/// Whether clients must prove who they are before they see anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Nla,
+    WithoutNla,
+}
+
 const NAME: &str = "WinRDPd";
+pub const WITHOUT_NLA: &str = "without-nla";
 const POLL: Duration = Duration::from_millis(250);
 /// Keeps a process that always fails from starting in a tight loop.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
@@ -105,9 +113,14 @@ fn report(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, go
 }
 
 fn supervise() -> Result<(), Box<dyn Error>> {
+    // The installer writes the mode into the command line of the service. Anything unknown is safe.
+    let mode = match std::env::args().nth(2).as_deref() {
+        Some(WITHOUT_NLA) => Mode::WithoutNla,
+        _ => Mode::Nla,
+    };
     let directory = files::own_directory()?;
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = supervise_once(&files::read_identity(&directory)?) {
+        if let Err(error) = supervise_once(&files::read_identity(&directory)?, mode) {
             log(&format!("restarting the network process: {error}"));
         }
         let failed = Instant::now();
@@ -119,8 +132,8 @@ fn supervise() -> Result<(), Box<dyn Error>> {
 }
 
 /// Runs one network process, and one process of each other kind in the session that owns the console.
-fn supervise_once(identity: &Identity) -> Result<(), Box<dyn Error>> {
-    let mut network = Network::start(identity)?;
+fn supervise_once(identity: &Identity, mode: Mode) -> Result<(), Box<dyn Error>> {
+    let mut network = Network::start(identity, mode)?;
     let mut viewer: Option<Sid> = None;
     let mut console = Follower::new("console helper");
     let mut user_process = Follower::new("user process");
@@ -321,7 +334,7 @@ struct Network {
 }
 
 impl Network {
-    fn start(identity: &Identity) -> Result<Self, Box<dyn Error>> {
+    fn start(identity: &Identity, mode: Mode) -> Result<Self, Box<dyn Error>> {
         let (child_input, input) = pipe()?;
         let (output, child_output) = pipe()?;
         let child = Child::start_network(child_input.into(), child_output.into())?;
@@ -331,6 +344,7 @@ impl Network {
             &ToNetwork::Settings {
                 certificate: identity.certificate.clone(),
                 key: identity.key.clone(),
+                with_nla: mode == Mode::Nla,
             },
         )?;
         // Bounded, so that the process waits instead of filling memory.
