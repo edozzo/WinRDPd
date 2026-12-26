@@ -8,7 +8,7 @@
 
 A client connects at any time, also when nobody is logged in, and works as the Windows user it names. TermService stays stopped.
 
-The computer still has one console. Only one user is visible and one client connected at a time. Users who were there before keep their programs running in the background. Several clients working at the same time stay a [research goal](../roadmap.md#research).
+The computer still has one console. Only one user is visible and one client connected at a time. Users who were there before keep their programs running in the background. Several clients working at the same time are wanted by the maintainer, and stay [research](../roadmap.md#several-sessions-at-the-same-time) until their quality is known. The processes below must therefore not assume a single session.
 
 ## Evidence
 

@@ -134,7 +134,26 @@ TermService stayed stopped throughout. The account and its profile were removed.
 
 ## Research
 
-**Independent sessions.** No documented mechanism without RDS is known. See [where TermService matters](README.md#where-termservice-matters). Kept as a goal, with no design work until a documented mechanism is found.
+### Several sessions at the same time
+
+The maintainer considers this necessary. Windows keeps several logged-in sessions without TermService (M7), but only the console session has a display.
+
+**A display for the others is not available.** An indirect display driver can serve remote sessions only if the Remote Desktop stack created its device. Otherwise [initialization fails](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/iddcx/ne-iddcx-iddcx_adapter_flags).
+
+**Single windows can still be drawn.** One run on 2026-12-26 in a session disconnected with `tsdiscon`, TermService stopped:
+
+| Tried in the background session | Result |
+| --- | --- |
+| Copying the screen, moving the pointer, `SendInput` | Failed. `SendInput` reported access denied. |
+| `PrintWindow` on the taskbar, Explorer, Notepad, a console, the management console and the desktop | Drawn with plausible content, also for programs started in the background |
+| `PrintWindow` on the Settings app | Almost empty, 6 colors |
+| The clock in the taskbar | Missing |
+| Text sent to Notepad as window messages | Arrived |
+| Composing 8 windows into one picture | Looked like the desktop, 0.4 to 0.5 seconds with an unoptimized script |
+
+So a background session could be offered with reduced quality. Not tested: menus, dragging, keyboard shortcuts, browsers, video, dialogs of other privileges, speed with optimized code. Input as window messages is not equivalent to real input, and some programs ignore it.
+
+The [Product Terms](README.md#contractual-limits) mention hosting a graphical interface with RDS "or other technology". Several users at the same time are the clearest case for that clause. Settle it before use beyond the lab.
 
 ## Decisions for the maintainer
 
