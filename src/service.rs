@@ -1,5 +1,6 @@
-//! The Windows service. It runs as SYSTEM, opens no network connection and starts two processes:
-//! one for the network with few rights, and one for the desktop in the console session.
+//! The Windows service. It runs as SYSTEM, opens no network connection and starts three processes:
+//! one for the network with few rights, one for the desktop in the console session, and one with
+//! the rights of the user there.
 
 #![allow(unsafe_code, reason = "service APIs are only reachable through FFI")]
 
@@ -117,63 +118,45 @@ fn supervise() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Runs one network process, and one helper at a time in the session that owns the console.
+/// Runs one network process, and one process of each other kind in the session that owns the console.
 fn supervise_once(identity: &Identity) -> Result<(), Box<dyn Error>> {
     let mut network = Network::start(identity)?;
     let mut viewer: Option<Sid> = None;
-    let mut helper: Option<(u32, Child)> = None;
-    let mut failure: Option<(u32, Instant)> = None;
+    let mut console = Follower::new("console helper");
+    let mut user_process = Follower::new("user process");
     let mut entry: Option<Entry> = None;
     while !STOP.load(Ordering::Relaxed) {
         if !network.child.is_running() {
             return Err("it ended".into());
         }
         // Nobody gets a view before a login, and nobody sees the desktop of somebody else.
-        let session = match &viewer {
+        let (session, is_logged_in) = match &viewer {
             Some(user) => match sessions::open_to(user) {
-                Ok(Access::Allowed(session)) => Some(session),
-                Ok(Access::Changing) => None,
+                Ok(Access::Own(session)) => (Some(session), true),
+                Ok(Access::LoginScreen(session)) => (Some(session), false),
+                Ok(Access::Changing) => (None, false),
                 Ok(Access::OtherUser) => {
                     log("another user is at the console");
                     viewer = None;
                     entry = None;
                     ipc::send(&mut network.input, &ToNetwork::End)?;
-                    None
+                    (None, false)
                 }
                 Err(error) => {
                     log(&format!("cannot tell who is at the console: {error}"));
-                    None
+                    (None, false)
                 }
             },
-            None => None,
+            None => (None, false),
         };
-        let is_current = match &helper {
-            Some((owner, helper)) => session == Some(*owner) && helper.is_running(),
-            None => session.is_none(),
-        };
-        // A helper that just failed gets a pause, but a new session is served at once.
-        let must_wait = failure.is_some_and(|(failed, since)| {
-            session == Some(failed) && since.elapsed() < RESTART_DELAY
-        });
-        if !is_current && !must_wait {
-            let previous = helper.take().map(|(owner, _)| owner);
-            if let Some(session) = session
-                && previous == Some(session)
-            {
-                log(&format!("the helper in session {session} ended"));
-                failure = Some((session, Instant::now()));
-            } else if let Some(session) = session {
-                match network.start_helper(session) {
-                    Ok(new) => {
-                        log(&format!("showing session {session}"));
-                        helper = Some((session, new));
-                    }
-                    Err(error) => {
-                        log(&format!("no helper in session {session}: {error}"));
-                        failure = Some((session, Instant::now()));
-                    }
-                }
-            }
+        console.follow(session, |session| network.start_console(session));
+        // The rights of the user exist only after the login.
+        if let Some(user) = &viewer {
+            user_process.follow(session.filter(|_| is_logged_in), |session| {
+                network.start_session(user, session)
+            });
+        } else {
+            user_process.follow(None, |_| Err("nobody is connected".into()));
         }
         if let Some(session) = session
             && let Some(waiting) = &mut entry
@@ -204,7 +187,8 @@ fn supervise_once(identity: &Identity) -> Result<(), Box<dyn Error>> {
                 }
                 entry = result.ok();
                 viewer = entry.as_ref().map(|entry| entry.user.clone());
-                failure = None;
+                console.failure = None;
+                user_process.failure = None;
                 let answer = ToNetwork::Answer {
                     login,
                     admitted: viewer.is_some(),
@@ -273,6 +257,62 @@ impl Entry {
     }
 }
 
+/// A process that follows the console from one session to the next.
+struct Follower {
+    name: &'static str,
+    current: Option<(u32, Child)>,
+    failure: Option<(u32, Instant)>,
+}
+
+impl Follower {
+    fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            current: None,
+            failure: None,
+        }
+    }
+
+    /// Makes sure that the process runs in this session, or nowhere.
+    fn follow(
+        &mut self,
+        session: Option<u32>,
+        start: impl FnOnce(u32) -> Result<Child, Box<dyn Error>>,
+    ) {
+        let is_current = match &self.current {
+            Some((place, process)) => session == Some(*place) && process.is_running(),
+            None => session.is_none(),
+        };
+        // A process that just failed gets a pause, but a new session is served at once.
+        let must_wait = self.failure.is_some_and(|(failed, since)| {
+            session == Some(failed) && since.elapsed() < RESTART_DELAY
+        });
+        if is_current || must_wait {
+            return;
+        }
+        let previous = self.current.take().map(|(place, _)| place);
+        let Some(session) = session else {
+            return;
+        };
+        let name = self.name;
+        if previous == Some(session) {
+            log(&format!("the {name} in session {session} ended"));
+            self.failure = Some((session, Instant::now()));
+            return;
+        }
+        match start(session) {
+            Ok(process) => {
+                log(&format!("{name} started in session {session}"));
+                self.current = Some((session, process));
+            }
+            Err(error) => {
+                log(&format!("no {name} in session {session}: {error}"));
+                self.failure = Some((session, Instant::now()));
+            }
+        }
+    }
+}
+
 struct Network {
     child: Child,
     input: File,
@@ -309,14 +349,33 @@ impl Network {
         })
     }
 
-    /// Starts a helper and connects it directly to the network process.
-    fn start_helper(&mut self, session: u32) -> Result<Child, Box<dyn Error>> {
-        let (helper_input, write) = pipe()?;
-        let (read, helper_output) = pipe()?;
-        let helper = Child::start_console(session, helper_input.into(), helper_output.into())?;
+    fn start_console(&mut self, session: u32) -> Result<Child, Box<dyn Error>> {
+        self.connect(
+            |input, output| Child::start_console(session, input, output),
+            |read, write| ToNetwork::Console { read, write },
+        )
+    }
+
+    fn start_session(&mut self, user: &Sid, session: u32) -> Result<Child, Box<dyn Error>> {
+        let user = sessions::token_of(user, session)?;
+        self.connect(
+            |input, output| Child::start_session(&user, input, output),
+            |read, write| ToNetwork::Session { read, write },
+        )
+    }
+
+    /// Connects a new process directly to the network process.
+    fn connect(
+        &mut self,
+        start: impl FnOnce(OwnedHandle, OwnedHandle) -> windows::core::Result<Child>,
+        message: impl FnOnce(u64, u64) -> ToNetwork,
+    ) -> Result<Child, Box<dyn Error>> {
+        let (input, write) = pipe()?;
+        let (read, output) = pipe()?;
+        let process = start(input.into(), output.into())?;
         let read = self.child.give(read.into())?;
         let write = self.child.give(write.into())?;
-        ipc::send(&mut self.input, &ToNetwork::Console { read, write })?;
-        Ok(helper)
+        ipc::send(&mut self.input, &message(read, write))?;
+        Ok(process)
     }
 }

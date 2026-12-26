@@ -1,7 +1,15 @@
 //! IronRDP client for tests over loopback. Shared by the server and the synthetic example.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
+use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardGeneralCapabilityFlags, FileContentsRequest, FileContentsResponse,
+    FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
+};
+use ironrdp_cliprdr::{CliprdrClient, CliprdrSvcMessages};
 use ironrdp_connector::connection_activation::{
     ConnectionActivationSequence, ConnectionActivationState,
 };
@@ -9,6 +17,7 @@ use ironrdp_connector::{
     ClientConnector, Config, ConnectionOutcome, ConnectionResult, ConnectorResult, Credentials,
     DesktopSize,
 };
+use ironrdp_core::impl_as_any;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
@@ -28,7 +37,9 @@ pub struct Client {
     pub image: DecodedImage,
     /// The last shape of the pointer.
     #[allow(dead_code, reason = "not every test looks at it")]
-    pub pointer: Option<std::sync::Arc<DecodedPointer>>,
+    pub pointer: Option<Arc<DecodedPointer>>,
+    #[allow(dead_code, reason = "not every test looks at it")]
+    pub clipboard: Arc<Mutex<ClientClipboard>>,
     /// Repeats the part of the connection sequence that a change of size needs.
     activation: (Config, u16, u16),
 }
@@ -43,11 +54,15 @@ impl Client {
     ) -> ConnectorResult<Self> {
         let tcp = TcpStream::connect(address).await.unwrap();
         let config = config(username, password, true, size);
+        let clipboard = Arc::new(Mutex::new(ClientClipboard::default()));
         let mut connector = ClientConnector::new(config.clone(), tcp.local_addr().unwrap())
             .with_static_channel(
                 DrdynvcClient::new()
                     .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
-            );
+            )
+            .with_static_channel(CliprdrClient::new(Box::new(ClipboardBackend(Arc::clone(
+                &clipboard,
+            )))));
         let mut framed = TokioFramed::new(tcp);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -90,6 +105,7 @@ impl Client {
             stage: active_stage(result),
             image,
             pointer: None,
+            clipboard,
         })
     }
 
@@ -118,7 +134,62 @@ impl Client {
                 _ => {}
             }
         }
-        Ok(())
+        self.send_clipboard().await
+    }
+
+    /// Offers new content, which replaces the old.
+    #[allow(dead_code, reason = "not every test uses the clipboard")]
+    pub async fn copy(&mut self, content: Vec<(ClipboardFormat, Vec<u8>)>) {
+        self.clipboard.lock().unwrap().copy(content);
+        self.send_clipboard().await.unwrap();
+    }
+
+    /// Asks for what the server offered under this name or number, and waits for it.
+    #[allow(dead_code, reason = "not every test uses the clipboard")]
+    pub async fn paste(&mut self, wanted: ClipboardFormat) -> Option<Vec<u8>> {
+        let is_wanted = |offered: &&ClipboardFormat| match wanted.name() {
+            Some(name) => offered.name() == Some(name),
+            None => offered.id() == wanted.id(),
+        };
+        loop {
+            {
+                let mut clipboard = self.clipboard.lock().unwrap();
+                if let Some(format) = clipboard.offered.iter().find(is_wanted) {
+                    let request = ClipboardMessage::SendInitiatePaste(format.id());
+                    clipboard.outgoing.push_back(request);
+                    break;
+                }
+            }
+            self.read().await.unwrap();
+        }
+        self.send_clipboard().await.unwrap();
+        loop {
+            if let Some(answer) = self.clipboard.lock().unwrap().answers.pop_front() {
+                return answer;
+            }
+            self.read().await.unwrap();
+        }
+    }
+
+    async fn send_clipboard(&mut self) -> Result<(), String> {
+        loop {
+            let Some(message) = self.clipboard.lock().unwrap().outgoing.pop_front() else {
+                return Ok(());
+            };
+            let channel = self.stage.get_svc_processor_mut::<CliprdrClient>().unwrap();
+            let messages: CliprdrSvcMessages<_> = match message {
+                ClipboardMessage::SendInitiateCopy(formats) => channel.initiate_copy(&formats),
+                ClipboardMessage::SendFormatData(data) => channel.submit_format_data(data),
+                ClipboardMessage::SendInitiatePaste(format) => channel.initiate_paste(format),
+                other => panic!("unexpected {other:?}"),
+            }
+            .unwrap();
+            let bytes = self.stage.process_svc_processor_messages(messages).unwrap();
+            self.framed
+                .write_all(&bytes)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
     }
 
     /// Asks for a desktop of this size, as a resized window does. Returns false if the server is not
@@ -165,6 +236,83 @@ impl Client {
             }
         }
     }
+}
+
+/// The clipboard of the client's computer.
+#[derive(Debug, Default)]
+pub struct ClientClipboard {
+    content: Vec<(ClipboardFormat, Vec<u8>)>,
+    /// What the server offered last.
+    pub offered: Vec<ClipboardFormat>,
+    /// What the server sent for each request, in order.
+    answers: VecDeque<Option<Vec<u8>>>,
+    outgoing: VecDeque<ClipboardMessage>,
+    /// Leaves requests of the server open.
+    pub is_silent: bool,
+}
+
+impl ClientClipboard {
+    fn copy(&mut self, content: Vec<(ClipboardFormat, Vec<u8>)>) {
+        self.content = content;
+        let formats = self.content.iter().map(|(format, _)| format.clone());
+        let offer = ClipboardMessage::SendInitiateCopy(formats.collect());
+        self.outgoing.push_back(offer);
+    }
+}
+
+#[derive(Debug)]
+struct ClipboardBackend(Arc<Mutex<ClientClipboard>>);
+
+impl_as_any!(ClipboardBackend);
+
+impl CliprdrBackend for ClipboardBackend {
+    fn temporary_directory(&self) -> &str {
+        ""
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+    }
+
+    fn on_ready(&mut self) {}
+
+    fn on_request_format_list(&mut self) {
+        let mut clipboard = self.0.lock().unwrap();
+        let content = std::mem::take(&mut clipboard.content);
+        clipboard.copy(content);
+    }
+
+    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        self.0.lock().unwrap().offered = available_formats.to_vec();
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        let mut clipboard = self.0.lock().unwrap();
+        if clipboard.is_silent {
+            return;
+        }
+        let mut content = clipboard.content.iter();
+        let data = content
+            .find(|(format, _)| format.id() == request.format)
+            .map_or_else(OwnedFormatDataResponse::new_error, |(_, bytes)| {
+                OwnedFormatDataResponse::new_data(bytes.clone())
+            });
+        clipboard
+            .outgoing
+            .push_back(ClipboardMessage::SendFormatData(data));
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        let answer = (!response.is_error()).then(|| response.into_data().into_owned());
+        self.0.lock().unwrap().answers.push_back(answer);
+    }
+
+    fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
+    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _: LockDataId) {}
+    fn on_unlock(&mut self, _: LockDataId) {}
 }
 
 fn active_stage(result: ConnectionResult) -> ActiveStage {

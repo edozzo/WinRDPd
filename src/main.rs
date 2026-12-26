@@ -7,6 +7,7 @@
 mod account;
 mod attempts;
 mod capture;
+mod clipboard;
 mod console;
 mod display;
 #[cfg_attr(not(test), expect(dead_code, reason = "the login library reads"))]
@@ -18,6 +19,8 @@ mod network;
 mod pointer;
 mod server;
 mod service;
+mod session;
+mod share;
 mod viewing;
 mod window;
 
@@ -68,6 +71,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("network") => {
             log_panics();
             network::run(ADDRESS).inspect_err(|error| log::log(&format!("ended: {error}")))
+        }
+        Some("session") => {
+            log_panics();
+            session::run()
         }
         Some(_) => Err("usage: winrdpd [serve | install | uninstall]".into()),
     }

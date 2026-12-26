@@ -14,7 +14,10 @@ const NO_SESSION: u32 = u32::MAX;
 
 /// Whether a user may see the console.
 pub enum Access {
-    Allowed(u32),
+    /// Nobody is logged in there, so it shows the login screen.
+    LoginScreen(u32),
+    /// The user is logged in there. The screen may be locked.
+    Own(u32),
     OtherUser,
     /// Windows is just changing the session.
     Changing,
@@ -26,8 +29,9 @@ pub fn open_to(user: &Sid) -> Result<Access> {
         return Ok(Access::Changing);
     };
     Ok(match owner(session)? {
-        Some(owner) if owner != *user => Access::OtherUser,
-        _ => Access::Allowed(session),
+        None => Access::LoginScreen(session),
+        Some(owner) if owner == *user => Access::Own(session),
+        Some(_) => Access::OtherUser,
     })
 }
 
@@ -83,13 +87,24 @@ fn is_locked(session: u32) -> Result<bool> {
 
 /// The user who is logged in to a session, if any.
 fn owner(session: u32) -> Result<Option<Sid>> {
+    token(session)?.map(|account| account.sid()).transpose()
+}
+
+/// The token with which the programs of the session run, if its user is logged in there.
+pub fn token_of(user: &Sid, session: u32) -> Result<Account> {
+    match token(session)? {
+        // The user may have changed since the last look.
+        Some(account) if account.sid()? == *user => Ok(account),
+        _ => Err(ERROR_NO_TOKEN.into()),
+    }
+}
+
+fn token(session: u32) -> Result<Option<Account>> {
     let mut token = HANDLE::default();
     // SAFETY: the out pointer is a live local.
     match unsafe { WTSQueryUserToken(session, &mut token) } {
         // SAFETY: the call succeeded, so this is an open handle that nothing else owns.
-        Ok(()) => Account::from_token(unsafe { Owned::new(token) })
-            .sid()
-            .map(Some),
+        Ok(()) => Ok(Some(Account::from_token(unsafe { Owned::new(token) }))),
         Err(error) if error.code() == ERROR_NO_TOKEN.to_hresult() => Ok(None),
         Err(error) => Err(error),
     }

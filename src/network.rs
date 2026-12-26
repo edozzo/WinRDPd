@@ -19,31 +19,38 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::capture::Update;
 use crate::input::{Action, Control, Held};
-use crate::ipc::{self, ACTIONS_PER_MESSAGE, FromConsole, FromNetwork, ToConsole, ToNetwork};
-use crate::log::set_sink;
-use crate::server::{self, Accounts, Identity, Login, Screen};
+use crate::ipc::{
+    self, ACTIONS_PER_MESSAGE, FromConsole, FromNetwork, FromSession, ToConsole, ToNetwork,
+    ToSession,
+};
+use crate::log::{log, set_sink};
+use crate::server::{self, Accounts, Clipboard, Identity, Login, Screen};
 use crate::viewing::{Request, Viewing};
 
 /// Used until the first helper reports the real size. A later image corrects it.
 const FALLBACK_SIZE: (u32, u32) = (1024, 768);
-/// In bytes. Well below the limit of a message.
-const LOG_LIMIT: usize = 2000;
 
 pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
     let (mut input, output) = crate::standard_pipes()?;
     let output = Arc::new(Mutex::new(output));
     set_sink({
         let output = Arc::clone(&output);
-        move |message| tell_service(&output, &FromNetwork::Log(shortened(message)))
+        move |message| tell_service(&output, &FromNetwork::Log(ipc::shortened(message)))
     });
     let ToNetwork::Settings { certificate, key } = ipc::receive(&mut input)? else {
         return Err("the service sent no settings".into());
     };
 
     let console = Console::default();
+    let session = Session::default();
+    let clipboard = Clipboard::new({
+        let session = session.clone();
+        move |message| session.tell(&ToSession::Share(message))
+    });
     let (answer, answers) = mpsc::channel(1);
     thread::spawn({
         let console = console.clone();
+        let clipboard = clipboard.clone();
         move || {
             loop {
                 match ipc::receive(&mut input) {
@@ -53,6 +60,11 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
                         let (read, write) = unsafe { (adopt(read), adopt(write)) };
                         console.attach(read, write);
                     }
+                    Ok(ToNetwork::Session { read, write }) => {
+                        // SAFETY: as above.
+                        let (read, write) = unsafe { (adopt(read), adopt(write)) };
+                        session.attach(read, write, &clipboard);
+                    }
                     Ok(ToNetwork::Answer { login, admitted }) => {
                         if admitted {
                             console.state().closed = false;
@@ -60,7 +72,10 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
                         // Fails only when the server is ending.
                         let _ = answer.blocking_send((login, admitted));
                     }
-                    Ok(ToNetwork::End) => console.close(),
+                    Ok(ToNetwork::End) => {
+                        console.close();
+                        session.close();
+                    }
                     // An error means that the service ended.
                     Ok(ToNetwork::Settings { .. }) | Err(_) => break,
                 }
@@ -84,6 +99,7 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
             let console = console.clone();
             Some(Arc::new(move |width, height| console.fit(width, height)))
         },
+        clipboard: Some(clipboard),
     };
     let accounts = ServiceAccounts {
         output: Arc::clone(&output),
@@ -157,10 +173,6 @@ fn tell_service(output: &Mutex<File>, message: &FromNetwork) {
     let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
     // Without the service this process is about to end.
     let _ = ipc::send(&mut *output, message);
-}
-
-fn shortened(message: &str) -> String {
-    message[..message.floor_char_boundary(LOG_LIMIT)].to_owned()
 }
 
 /// Admits everybody who logged in. Unlike the program that a user starts, the service must work
@@ -281,6 +293,62 @@ impl State {
     }
 }
 
+/// The current process of the user. Clones share it.
+#[derive(Clone, Default)]
+struct Session(Arc<Mutex<Pipe>>);
+
+#[derive(Default)]
+struct Pipe {
+    input: Option<File>,
+    /// Counts the processes, so that the end of an old one does not affect the next.
+    number: u32,
+}
+
+impl Session {
+    fn pipe(&self) -> MutexGuard<'_, Pipe> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn attach(&self, mut messages: File, input: File, clipboard: &Clipboard) {
+        let mut pipe = self.pipe();
+        pipe.input = Some(input);
+        pipe.number = pipe.number.wrapping_add(1);
+        let number = pipe.number;
+        drop(pipe);
+        // What the client still expects from the process before.
+        clipboard.desktop_ended();
+        clipboard.desktop_started();
+        let (session, clipboard) = (self.clone(), clipboard.clone());
+        // Ends with its process.
+        thread::spawn(move || {
+            while let Ok(message) = ipc::receive(&mut messages) {
+                match message {
+                    FromSession::Share(message) => clipboard.receive(message),
+                    FromSession::Log(line) => log(&format!("session: {line}")),
+                }
+            }
+            let mut pipe = session.pipe();
+            if pipe.number == number {
+                pipe.input = None;
+                drop(pipe);
+                clipboard.desktop_ended();
+            }
+        });
+    }
+
+    /// Returns whether there is a process that gets the message.
+    fn tell(&self, message: &ToSession) -> bool {
+        self.pipe()
+            .input
+            .as_mut()
+            .is_some_and(|input| ipc::send(input, message).is_ok())
+    }
+
+    fn close(&self) {
+        self.pipe().input = None;
+    }
+}
+
 /// Recognizes Ctrl+Alt+Del, which Windows accepts from no program but a service.
 #[derive(Default)]
 struct SecureAttention {
@@ -340,14 +408,6 @@ mod tests {
         assert!(attention.pressed(&[Action::Down(alt), Action::Down(delete)]));
         assert!(!attention.pressed(&[Action::Up(delete), Action::Up(alt)]));
         assert!(!attention.pressed(&[Action::Down(delete)]));
-    }
-
-    #[test]
-    fn long_messages_are_cut_between_characters() {
-        let message = "è".repeat(LOG_LIMIT);
-        assert_eq!(shortened(&message).len(), LOG_LIMIT);
-        assert_eq!(shortened(&format!("a{message}")).len(), LOG_LIMIT - 1);
-        assert_eq!(shortened("a"), "a");
     }
 
     /// The far ends of the pipes, as a helper sees them.

@@ -10,6 +10,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use client::Client;
+use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId};
 use ironrdp_connector::DesktopSize;
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_tokio::FramedWrite as _;
@@ -123,6 +124,44 @@ async fn client_sees_the_console_through_ctrl_alt_del_and_after_a_reconnect() {
     assert!(difference(&desktop, &secure) > 0.5);
     assert!(difference(&desktop, &back) < 0.5);
     assert!(difference(&desktop, &again) < 0.5);
+}
+
+#[tokio::test]
+#[ignore = "needs the installed service and opens the Run dialog"]
+async fn text_is_copied_in_both_directions() {
+    const CONTROL: (u8, KeyboardFlags) = (0x1D, KeyboardFlags::empty());
+    const PAUSE: Duration = Duration::from_secs(1);
+    let text = || ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT);
+    let content: Vec<u8> = "però 😀 winrdpd\0"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+
+    let mut client = log_in().await;
+    watch(&mut client, LOGIN).await;
+    client.copy(vec![(text(), content.clone())]).await;
+    // Windows and R.
+    press(
+        &mut client,
+        &[
+            (0x5B, KeyboardFlags::EXTENDED),
+            (0x13, KeyboardFlags::empty()),
+        ],
+    )
+    .await;
+    watch(&mut client, 2 * PAUSE).await;
+    // Paste and select everything.
+    for key in [0x2F, 0x1E] {
+        press(&mut client, &[CONTROL, (key, KeyboardFlags::empty())]).await;
+        watch(&mut client, PAUSE).await;
+    }
+    client.clipboard.lock().unwrap().offered.clear();
+    // Copy.
+    press(&mut client, &[CONTROL, (0x2E, KeyboardFlags::empty())]).await;
+    let pasted = timeout(Duration::from_secs(10), client.paste(text())).await;
+    // Escape.
+    press(&mut client, &[(0x01, KeyboardFlags::empty())]).await;
+    assert_eq!(pasted.expect("nothing was copied"), Some(content));
 }
 
 #[tokio::test]

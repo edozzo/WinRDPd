@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 use crate::capture::{BYTES_PER_PIXEL, Frame};
 use crate::input::{Action, Held};
 use crate::pointer::{Pixels, Pointer, Shape};
+use crate::share::{CONTENT_LIMIT, Format, Share};
 
 pub trait Message: Sized {
     /// The largest encoded size, checked before any allocation.
@@ -26,6 +27,8 @@ pub enum ToNetwork {
     End,
     /// Handles, valid in the receiving process, of the pipes to a new console helper.
     Console { read: u64, write: u64 },
+    /// The same for a new process of the user.
+    Session { read: u64, write: u64 },
 }
 
 /// From the network process to the service.
@@ -65,7 +68,27 @@ pub enum FromConsole {
     Pointer(Pointer),
 }
 
+/// From the network process to the process of the user.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToSession {
+    Share(Share),
+}
+
+/// From the process of the user to the network process.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FromSession {
+    Share(Share),
+    Log(String),
+}
+
 pub const ACTIONS_PER_MESSAGE: usize = 256;
+/// In bytes. Well below the limit of a message.
+const LOG_LIMIT: usize = 2000;
+
+/// Makes a line for the log fit into a message.
+pub fn shortened(line: &str) -> String {
+    line[..line.floor_char_boundary(LOG_LIMIT)].to_owned()
+}
 
 pub fn send<M: Message>(output: &mut impl Write, message: &M) -> io::Result<()> {
     let mut bytes = vec![0; 4];
@@ -152,6 +175,12 @@ fn put_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
     output.extend_from_slice(bytes);
 }
 
+fn put_pipes(output: &mut Vec<u8>, tag: u8, read: u64, write: u64) {
+    output.push(tag);
+    output.extend_from_slice(&read.to_le_bytes());
+    output.extend_from_slice(&write.to_le_bytes());
+}
+
 impl Message for ToNetwork {
     const LIMIT: usize = 64 * 1024;
 
@@ -162,11 +191,8 @@ impl Message for ToNetwork {
                 put_bytes(output, certificate);
                 put_bytes(output, key);
             }
-            Self::Console { read, write } => {
-                output.push(1);
-                output.extend_from_slice(&read.to_le_bytes());
-                output.extend_from_slice(&write.to_le_bytes());
-            }
+            Self::Console { read, write } => put_pipes(output, 1, *read, *write),
+            Self::Session { read, write } => put_pipes(output, 4, *read, *write),
             Self::Answer { login, admitted } => {
                 output.push(2);
                 output.extend_from_slice(&login.to_le_bytes());
@@ -191,6 +217,10 @@ impl Message for ToNetwork {
                 admitted: input.bool()?,
             },
             3 => Self::End,
+            4 => Self::Session {
+                read: input.u64()?,
+                write: input.u64()?,
+            },
             _ => return None,
         })
     }
@@ -382,6 +412,97 @@ impl Message for FromConsole {
     }
 }
 
+impl Message for ToSession {
+    const LIMIT: usize = CONTENT_LIMIT + 16;
+
+    fn encode(&self, output: &mut Vec<u8>) {
+        match self {
+            Self::Share(share) => encode_share(share, output),
+        }
+    }
+
+    fn decode(input: &mut Fields<'_>) -> Option<Self> {
+        let tag = input.u8()?;
+        decode_share(tag, input).map(Self::Share)
+    }
+}
+
+impl Message for FromSession {
+    const LIMIT: usize = CONTENT_LIMIT + 16;
+
+    fn encode(&self, output: &mut Vec<u8>) {
+        match self {
+            Self::Share(share) => encode_share(share, output),
+            Self::Log(text) => {
+                output.push(4);
+                put_bytes(output, text.as_bytes());
+            }
+        }
+    }
+
+    fn decode(input: &mut Fields<'_>) -> Option<Self> {
+        Some(match input.u8()? {
+            4 => Self::Log(input.text()?),
+            tag => Self::Share(decode_share(tag, input)?),
+        })
+    }
+}
+
+/// Uses the tags 0 to 3.
+fn encode_share(share: &Share, output: &mut Vec<u8>) {
+    let (tag, id) = match share {
+        Share::Offer(formats) => {
+            output.push(0);
+            return output.extend(formats.iter().map(|format| *format as u8));
+        }
+        Share::Request { id, .. } => (1, id),
+        Share::Content { id, bytes: None } => (2, id),
+        Share::Content { id, bytes: Some(_) } => (3, id),
+    };
+    output.push(tag);
+    output.extend_from_slice(&id.to_le_bytes());
+    match share {
+        Share::Request { format, .. } => output.push(*format as u8),
+        Share::Content {
+            bytes: Some(bytes), ..
+        } => put_bytes(output, bytes),
+        _ => {}
+    }
+}
+
+fn decode_share(tag: u8, input: &mut Fields<'_>) -> Option<Share> {
+    Some(match tag {
+        0 => {
+            let mut formats = Vec::new();
+            while !input.0.is_empty() {
+                formats.push(decode_format(input)?);
+            }
+            // In order and without duplicates, which also limits how many there can be.
+            if !formats.is_sorted_by(|one, next| one < next) {
+                return None;
+            }
+            Share::Offer(formats)
+        }
+        1 => Share::Request {
+            id: input.u32()?,
+            format: decode_format(input)?,
+        },
+        2 => Share::Content {
+            id: input.u32()?,
+            bytes: None,
+        },
+        3 => Share::Content {
+            id: input.u32()?,
+            bytes: Some(input.bytes()?),
+        },
+        _ => return None,
+    })
+}
+
+fn decode_format(input: &mut Fields<'_>) -> Option<Format> {
+    Format::ALL.get(usize::from(input.u8()?)).copied()
+}
+
 fn encode_pointer(pointer: &Pointer, output: &mut Vec<u8>) {
     let Pointer::Shape(shape) = pointer else {
         return output.push(2);
@@ -507,6 +628,10 @@ mod tests {
             round_trip(&ToNetwork::Console { read: 5, write: 6 }),
             ToNetwork::Console { read: 5, write: 6 }
         ));
+        assert!(matches!(
+            round_trip(&ToNetwork::Session { read: 5, write: 6 }),
+            ToNetwork::Session { read: 5, write: 6 }
+        ));
         assert!(matches!(round_trip(&ToNetwork::End), ToNetwork::End));
         let FromConsole::Image(frame) = round_trip(&FromConsole::Image(Frame {
             width: 2,
@@ -541,6 +666,51 @@ mod tests {
         // A pixel is missing.
         let body = [3, 2, 0, 1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4];
         assert!(FromConsole::decode(&mut Fields(&body)).is_none());
+    }
+
+    #[test]
+    fn clipboard_survives_the_trip() {
+        for share in [
+            Share::Offer(Vec::new()),
+            Share::Offer(Format::ALL.to_vec()),
+            Share::Request {
+                id: 7,
+                format: Format::Html,
+            },
+            Share::Content { id: 7, bytes: None },
+            Share::Content {
+                id: 7,
+                bytes: Some(vec![1, 2]),
+            },
+        ] {
+            let message = ToSession::Share(share.clone());
+            assert_eq!(round_trip(&message), message);
+            let message = FromSession::Share(share);
+            assert_eq!(round_trip(&message), message);
+        }
+        let message = FromSession::Log("ciao".to_owned());
+        assert_eq!(round_trip(&message), message);
+        // The largest content fits.
+        let largest = |length| {
+            ToSession::Share(Share::Content {
+                id: 1,
+                bytes: Some(vec![0; length]),
+            })
+        };
+        assert!(send(&mut Vec::new(), &largest(CONTENT_LIMIT)).is_ok());
+        assert!(send(&mut Vec::new(), &largest(CONTENT_LIMIT + 16)).is_err());
+        // Unknown, repeated and unordered formats.
+        for body in [&[0, 9][..], &[0, 1, 1], &[0, 1, 0], &[1, 0, 0, 0, 0, 4]] {
+            assert!(ToSession::decode(&mut Fields(body)).is_none(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn long_lines_are_cut_between_characters() {
+        let line = "è".repeat(LOG_LIMIT);
+        assert_eq!(shortened(&line).len(), LOG_LIMIT);
+        assert_eq!(shortened(&format!("a{line}")).len(), LOG_LIMIT - 1);
+        assert_eq!(shortened("a"), "a");
     }
 
     #[test]

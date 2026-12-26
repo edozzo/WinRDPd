@@ -85,6 +85,7 @@ async fn viewer_clicks_and_types_on_the_real_desktop() {
         size: || crate::display::size().map_err(|error| error.to_string()),
         capture: capture::start,
         resize: None,
+        clipboard: None,
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let control = Control::new(input::send);

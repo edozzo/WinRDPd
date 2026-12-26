@@ -70,6 +70,10 @@ impl Account {
         Self(token)
     }
 
+    pub fn token(&self) -> HANDLE {
+        *self.0
+    }
+
     /// Whether the account may use this computer from elsewhere: administrators and the members
     /// of the group that Windows itself uses for that.
     pub fn may_connect(&self) -> Result<bool> {

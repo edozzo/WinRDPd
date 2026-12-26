@@ -1,5 +1,7 @@
 //! RDP server that requires NLA and sends the desktop until the local user stops it.
 
+mod clipboard;
+
 use std::error::Error;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -31,6 +33,7 @@ use crate::input::{self, Control, Session};
 use crate::log::log;
 use crate::pointer::{Pixels, Pointer};
 use crate::viewing::{Permission, Request};
+pub use clipboard::Clipboard;
 
 pub const USERNAME: &str = "winrdpd";
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -79,6 +82,7 @@ pub fn run(
         capture: capture::start,
         // Somebody else sits at this screen.
         resize: None,
+        clipboard: None,
     };
     let identity = Identity::new().map_err(|error| error.to_string())?;
     run_with(
@@ -168,13 +172,14 @@ impl CredentialValidator for Validator {
     }
 }
 
-/// Where the images come from.
+/// The desktop, as far as the server needs it.
 pub struct Screen<S, C> {
     pub size: S,
     /// Starts a capture that ends when the receiver is dropped. A closed channel ends the session.
     pub capture: C,
     /// Asks for the best resolution for a client of this size. A later image shows the result.
     pub resize: Option<Resize>,
+    pub clipboard: Option<Clipboard>,
 }
 
 pub type Resize = Arc<dyn Fn(u32, u32) + Send + Sync>;
@@ -215,6 +220,7 @@ where
     let resized = Resized::default();
     let admitted = Arc::new(AtomicBool::new(false));
     let resize = screen.resize.clone();
+    let clipboard = screen.clipboard.clone();
     let mut rdp = RdpServer::builder()
         .with_addr(address)
         .with_hybrid(TlsAcceptor::from(Arc::new(tls)), public_key.clone())
@@ -233,6 +239,7 @@ where
         // The upstream default lets a second authenticated client evict the first.
         .with_connection_policy(ConnectionPolicy::Reject)
         .with_negotiation_timeout(NEGOTIATION_TIMEOUT)
+        .with_cliprdr_factory(clipboard.map(|clipboard| Box::new(clipboard) as _))
         .with_connection_handler(Some(Box::new(Connections {
             peer,
             resized,

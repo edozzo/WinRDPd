@@ -18,11 +18,22 @@ mod log;
 #[path = "../../src/pointer.rs"]
 #[allow(dead_code, reason = "only the types are needed")]
 mod pointer;
+#[path = "../../src/share.rs"]
+mod share;
 #[path = "../../src/viewing.rs"]
 #[allow(dead_code, reason = "only the types are needed")]
 mod viewing;
 
-use ipc::{FromConsole, FromNetwork, Message, ToConsole, ToNetwork, receive, send};
+use ipc::{
+    FromConsole, FromNetwork, FromSession, Message, ToConsole, ToNetwork, ToSession, receive, send,
+};
+
+/// The clipboard of the client reaches Windows only after this check.
+fn check_content(format: share::Format, input: &[u8]) {
+    if let Some(content) = share::checked(format, input.to_vec()) {
+        assert_eq!(share::checked(format, content.clone()), Some(content));
+    }
+}
 
 /// Whatever is accepted must have exactly one encoding.
 fn check<M: Message>(mut input: &[u8]) {
@@ -41,10 +52,13 @@ libfuzzer_sys::fuzz_target!(|input: &[u8]| {
     // The length is added here, because guessing it would waste most attempts.
     let mut message = (body.len() as u32).to_le_bytes().to_vec();
     message.extend_from_slice(body);
-    match selector % 4 {
+    match selector % 7 {
         0 => check::<ToConsole>(&message),
         1 => check::<FromNetwork>(&message),
         2 => check::<ToNetwork>(&message),
+        3 => check::<ToSession>(&message),
+        4 => check::<FromSession>(&message),
+        5 => share::Format::ALL.map(|format| check_content(format, body)).into_iter().collect(),
         _ => check::<FromConsole>(&message),
     }
 });

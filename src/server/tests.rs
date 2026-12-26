@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, ClipboardFormatName};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
@@ -13,6 +14,7 @@ use tokio::time::{sleep, timeout};
 use super::client::Client;
 use super::*;
 use crate::input::{Action, Held};
+use crate::share::{Format, Share};
 use crate::viewing::Viewing;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,6 +33,9 @@ struct Lab {
     captures: Arc<AtomicUsize>,
     /// The sizes that clients asked for.
     sizes: std::sync::mpsc::Receiver<(u32, u32)>,
+    clipboard: Clipboard,
+    /// What the desktop learned from the clipboard of the client.
+    shared: std::sync::mpsc::Receiver<Share>,
     /// The sender of the current capture, which tests drop to simulate a lost desktop.
     frames: Arc<std::sync::Mutex<Option<mpsc::Sender<Update>>>>,
 }
@@ -65,6 +70,16 @@ impl Lab {
         loop {
             if let Ok(request) = self.requests.try_recv() {
                 return request;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until the client wants to paste.
+    async fn next_request_for_content(&self) -> (u32, Format) {
+        loop {
+            if let Ok(Share::Request { id, format }) = self.shared.try_recv() {
+                return (id, format);
             }
             sleep(Duration::from_millis(10)).await;
         }
@@ -119,6 +134,8 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
     let captures = Arc::new(AtomicUsize::new(0));
     let (wanted, sizes) = std::sync::mpsc::channel();
     let frames = Arc::new(std::sync::Mutex::new(None));
+    let (share, shared) = std::sync::mpsc::channel();
+    let clipboard = Clipboard::new(move |message| share.send(message).is_ok());
     let screen = Screen {
         size: || Ok(SIZE),
         capture: {
@@ -134,6 +151,7 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
         resize: Some(Arc::new(move |width, height| {
             let _ = wanted.send((width, height));
         })),
+        clipboard: Some(clipboard.clone()),
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -158,6 +176,8 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
             requests,
             captures,
             sizes,
+            clipboard,
+            shared,
             frames,
         })
         .await;
@@ -344,6 +364,91 @@ async fn session_survives_a_change_of_the_display_size() {
         );
         viewing.stop();
         wait_for_disconnect(&mut client).await;
+    })
+    .await;
+}
+
+fn text() -> ClipboardFormat {
+    ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)
+}
+
+/// The number differs from the one of the server, as between two computers.
+fn html() -> ClipboardFormat {
+    ClipboardFormat::new(ClipboardFormatId::new(0xC123)).with_name(ClipboardFormatName::HTML)
+}
+
+/// Reads until the desktop learns something new from the client.
+async fn next_share(lab: &Lab, client: &mut Client) -> Share {
+    loop {
+        if let Ok(share) = lab.shared.try_recv() {
+            return share;
+        }
+        let _ = timeout(Duration::from_millis(10), client.read()).await;
+    }
+}
+
+#[tokio::test]
+async fn content_is_copied_in_both_directions() {
+    with_server(async |lab| {
+        // Copied before anybody connected.
+        lab.clipboard.receive(Share::Offer(vec![Format::Text]));
+        let mut client = lab.connect().await;
+        assert_eq!(
+            next_share(&lab, &mut client).await,
+            Share::Offer(Vec::new())
+        );
+        let (pasted, ()) = tokio::join!(client.paste(text()), async {
+            let (id, format) = lab.next_request_for_content().await;
+            assert_eq!(format, Format::Text);
+            // An answer to a request that nobody made changes nothing.
+            for (id, bytes) in [(id + 1, vec![9]), (id, vec![65, 0, 0, 0])] {
+                let bytes = Some(bytes);
+                lab.clipboard.receive(Share::Content { id, bytes });
+            }
+        });
+        assert_eq!(pasted, Some(vec![65, 0, 0, 0]));
+
+        client.copy(vec![(html(), b"<b>\0".to_vec())]).await;
+        assert_eq!(
+            next_share(&lab, &mut client).await,
+            Share::Offer(vec![Format::Html])
+        );
+        // A desktop that starts later learns it too.
+        lab.clipboard.desktop_started();
+        assert_eq!(
+            next_share(&lab, &mut client).await,
+            Share::Offer(vec![Format::Html])
+        );
+        for (format, expected) in [
+            (Format::Html, Some(b"<b>\0".to_vec())),
+            (Format::Image, None),
+        ] {
+            lab.clipboard.receive(Share::Request { id: 7, format });
+            assert_eq!(
+                next_share(&lab, &mut client).await,
+                Share::Content {
+                    id: 7,
+                    bytes: expected
+                }
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_gets_an_answer_when_the_desktop_ends() {
+    with_server(async |lab| {
+        lab.clipboard.receive(Share::Offer(vec![Format::Html]));
+        let mut client = lab.connect().await;
+        let (pasted, ()) = tokio::join!(client.paste(html()), async {
+            lab.next_request_for_content().await;
+            lab.clipboard.desktop_ended();
+        });
+        assert_eq!(pasted, None);
+        while !client.clipboard.lock().unwrap().offered.is_empty() {
+            client.read().await.unwrap();
+        }
     })
     .await;
 }

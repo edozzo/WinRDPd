@@ -28,6 +28,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{Error, HSTRING, PWSTR, Result, w};
 
 use super::security::with_rules;
+use crate::account::Account;
 
 /// Full access for SYSTEM and administrators, none for anybody else. Without it, every other
 /// service that runs as LOCAL SERVICE could open the network process and read the password.
@@ -46,12 +47,18 @@ impl Child {
     pub fn start_network(input: OwnedHandle, output: OwnedHandle) -> Result<Self> {
         // An empty name asks for a new window station, because the token cannot open the one of
         // the service.
-        start(&network_token()?, "network", "", input, output)
+        start(raw(&network_token()?), "network", "", input, output)
     }
 
     pub fn start_console(session: u32, input: OwnedHandle, output: OwnedHandle) -> Result<Self> {
         let token = console_token(session)?;
-        start(&token, "console", "winsta0\\default", input, output)
+        start(raw(&token), "console", "winsta0\\default", input, output)
+    }
+
+    /// Runs with the rights of the user, in the session that the token belongs to.
+    pub fn start_session(user: &Account, input: OwnedHandle, output: OwnedHandle) -> Result<Self> {
+        let token = user.token();
+        start(token, "session", "winsta0\\default", input, output)
     }
 
     pub fn is_running(&self) -> bool {
@@ -185,7 +192,7 @@ fn console_token(session: u32) -> Result<OwnedHandle> {
 /// Starts this executable. Only the supervising thread may call this, because the pipes can be
 /// inherited for a moment.
 fn start(
-    token: &OwnedHandle,
+    token: HANDLE,
     mode: &str,
     desktop: &str,
     input: OwnedHandle,
@@ -214,7 +221,7 @@ fn start(
         // command line is a writable buffer, as required.
         unsafe {
             CreateProcessAsUserW(
-                Some(raw(token)),
+                Some(token),
                 &HSTRING::from(executable.as_path()),
                 Some(PWSTR(command.as_mut_ptr())),
                 Some(security),
