@@ -16,8 +16,8 @@ Status — draft for human review, 2026-12-26. Scope: the view-only shadow serve
 
 1. **Network to server process.** Every byte is untrusted, including after authentication.
 2. **Authenticated account to authorized viewer.** A valid Windows account is not permission to view this desktop.
-3. **Viewer to local user.** Viewing requires consent from the user at the desktop, who can revoke it at any time.
-4. **Server process to Windows.** The process runs as the consenting user, without elevation. The secure desktop stays out of reach.
+3. **Viewer to local user.** The password decides who may view. The user at the desktop sees who is viewing and can stop it at any time.
+4. **Server process to Windows.** The process runs as the user whose desktop it shows, without elevation. The secure desktop stays out of reach.
 
 An administrator, or malware already running as the user, is out of scope: both can read the desktop without WinRDPd.
 
@@ -26,11 +26,9 @@ An administrator, or malware already running as the user, is out of scope: both 
 | Threat | Control | State |
 | --- | --- | --- |
 | Unauthenticated access or downgrade | Require NLA. Refuse TLS-only and standard RDP security. | Tested in the synthetic server |
-| Exposure to a network | `winrdpd serve` listens on every IPv4 interface by [decision](adr/0001-view-only-shadow-server.md#decisions), and only on an explicit command. NLA and local consent protect the desktop. | Accepted for the dedicated virtual machine |
-| Viewing without consent | Start capturing only after the local user agrees. End on stop, lock or loss of the desktop, and ask again. | Tested in `winrdpd` with a fake screen |
-| Accidental approval | The window takes no focus, and Allow works only after one second. Refuse after 30 seconds. | Tested in `winrdpd` |
+| Exposure to a network | `winrdpd serve` listens on every IPv4 interface by [decision](adr/0001-view-only-shadow-server.md#decisions), and only on an explicit command. NLA with a random password protects the desktop. | Accepted for the dedicated virtual machine |
+| Viewing unnoticed | An always visible window shows who is viewing. End on stop, lock or loss of the desktop. By [decision](adr/0001-view-only-shadow-server.md#why-there-is-no-question) nobody has to accept a viewer. | Tested in `winrdpd` with a fake screen |
 | Impersonated server | The certificate is self-signed and new at each start, so clients cannot verify it. Use a disposable password, which is worthless elsewhere. | Accepted until the certificate is persistent |
-| Repeated questions | Only a client that knows the password can cause one. Closing the window stops the server. | No limit on repetition |
 | Valid but unauthorized account | Authorize by SID, deny by default. | Tested in the synthetic server |
 | Forged delegated identity | See below. | Tested in the synthetic server |
 | Session takeover | Use `ConnectionPolicy::Reject`. The upstream default with NLA is `Preempt`. | Tested in the synthetic server |
@@ -51,5 +49,5 @@ An allowlist must never trust the delegated name. `SingleAccountPolicy` validate
 ## Open questions
 
 - Where a persistent TLS key should live, and how clients learn to trust its certificate.
-- How the consent prompt resists spoofing by another local program.
+- When to ask the local user again, for computers used by other people.
 - Which events an audit log needs, and who may read it.

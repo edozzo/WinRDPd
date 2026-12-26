@@ -81,21 +81,25 @@ Not covered: a completed CredSSP exchange, the Windows CredSSP backend, TLS reco
 
 ### M5. View-only shadow server
 
-The question: can the previous results form a server that shows the desktop only while the local user agrees? `winrdpd serve` implements it. [ADR 0001](adr/0001-view-only-shadow-server.md) explains the design.
+The question: can the previous results form a server that shows the desktop safely to one viewer? `winrdpd serve` implements it. [ADR 0001](adr/0001-view-only-shadow-server.md) explains the design.
 
 Automated tests, over loopback with a fake screen, show that:
 
-- nothing is captured before the user agrees, and a refused client is disconnected
-- no answer within 30 seconds counts as a refusal
+- nothing is captured before the status window admits the viewer
+- a client that connects while the session is locked is refused
 - stopping, locking and losing the desktop disconnect the viewer with a reason, and an image already waiting is not sent
-- a wrong password never reaches the user
-- a question disappears when its viewer leaves
+- a wrong password never reaches the window
+- the window notices when the viewer leaves
 
 A separate local test captured the real desktop at its full size.
 
-The maintainer viewed the real desktop with a client on the same machine. The picture stayed black until the client left full screen. Two causes are possible, and neither is confirmed: a full screen client that covers the desktop it shows, or a screen that did not change. The first image from DXGI was blank in 8 of 8 measurements, and the next one comes only when the screen changes, so the status window now shows a running time.
+The first version asked the local user to accept each connection. The maintainer [removed the question](adr/0001-view-only-shadow-server.md#why-there-is-no-question) after the first live tests.
 
-Still to check by hand: whether the black screen is gone, FreeRDP, access from another computer, a lock during viewing, and whether mstsc reconnects by itself after a refusal.
+The real desktop was viewed with mstsc, by the maintainer, and with FreeRDP 3.34.2, in an unattended run over loopback. The FreeRDP picture was live and had the right content. The maintainer also reached the server from a second virtual machine.
+
+A client on the same machine that covers the whole screen shows a blank picture, because it displays itself. The desktop appears once the client window is smaller. Separately, the first image from DXGI was blank in 8 of 8 measurements, and the next one comes only when the screen changes, so the status window shows a running time.
+
+Still to check by hand: a lock during viewing, whether mstsc reconnects by itself after Stop, and long sessions.
 
 The negotiation limit stays at 10 seconds. A client may need a second attempt if its user types the password slowly.
 

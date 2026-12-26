@@ -1,4 +1,4 @@
-//! RDP server that requires NLA and sends the desktop only while the local user allows it.
+//! RDP server that requires NLA and sends the desktop until the local user stops it.
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -22,7 +22,7 @@ use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
 use crate::capture::{self, BYTES_PER_PIXEL, Frame};
-use crate::consent::{Permission, Request};
+use crate::viewing::{Permission, Request};
 
 pub const USERNAME: &str = "winrdpd";
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,8 +41,7 @@ pub fn disposable_password() -> Result<String, getrandom::Error> {
         .collect())
 }
 
-/// Serves until an error occurs. Every login sends a request, and nothing else reaches the
-/// local user.
+/// Serves until an error occurs. Every login sends a request, which the window answers.
 pub fn run(
     address: SocketAddr,
     password: String,
@@ -223,7 +222,7 @@ struct Updates<C> {
     permission: Permission,
     size: Size,
     capture: C,
-    /// Exists only after the user agreed.
+    /// Exists only after the window admitted the viewer.
     frames: Option<mpsc::Receiver<Frame>>,
     disconnect: Option<ErrorInfoDisconnectHandle>,
     ended: bool,
@@ -269,7 +268,7 @@ where
             // Stops the capture.
             self.frames = None;
             // Without a reason, a client may take the end for a network fault and reconnect by
-            // itself, which would ask the user again.
+            // itself right after the user stopped it.
             let reason =
                 ErrorInfo::ProtocolIndependentCode(ProtocolIndependentCode::RpcInitiatedDisconnect);
             let told = self

@@ -1,6 +1,4 @@
-//! The window that asks for consent, shows who is viewing and lets the user stop it.
-//!
-//! It never takes the keyboard focus, so typing in another window cannot answer a request.
+//! The window that shows who is viewing and lets the local user stop it.
 
 #![allow(unsafe_code, reason = "windows are only reachable through FFI")]
 
@@ -14,26 +12,23 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FLASHW_ALL, FLASHWINFO,
-    FlashWindowEx, GetDlgItem, GetMessageW, HMENU, IDC_ARROW, IDCANCEL, IsDialogMessageW,
-    LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW,
-    SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COMMAND, WM_DESTROY, WM_SETFONT, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CAPTION,
-    WS_CHILD, WS_EX_TOPMOST, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetDlgItem, GetMessageW,
+    HMENU, IDC_ARROW, IDCANCEL, IsDialogMessageW, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW, SetTimer, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
-use crate::consent::{Consent, Request, View};
+use crate::viewing::{Request, View, Viewing};
 
 const TICK_MS: u32 = 250;
 
 // Enter sends IDOK when no button has the focus. No control uses it, so it does nothing.
 const TEXT_ID: i32 = 100;
-const ALLOW_ID: i32 = 101;
-/// Escape sends this, so the keyboard shortcut always refuses.
+/// Escape sends this too.
 const STOP_ID: i32 = IDCANCEL.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +38,7 @@ pub enum Closed {
 }
 
 struct Ui {
-    consent: Consent,
+    viewing: Viewing,
     requests: Receiver<Request>,
     shown: Option<View>,
     server_stopped: bool,
@@ -101,7 +96,7 @@ fn open(requests: Receiver<Request>) -> Result<HWND> {
         return Err(Error::from_thread());
     }
     UI.set(Some(Ui {
-        consent: Consent::new(),
+        viewing: Viewing::new(),
         requests,
         shown: None,
         server_stopped: false,
@@ -156,20 +151,12 @@ fn open(requests: Receiver<Request>) -> Result<HWND> {
     };
     let controls = [
         child(w!("STATIC"), w!(""), WS_VISIBLE, [16, 14, 340, 62], TEXT_ID)?,
-        // The first control gets the focus when the user activates the window.
         child(
             w!("BUTTON"),
-            w!(""),
+            w!("Stop"),
             WS_TABSTOP,
             [246, 88, 100, 28],
             STOP_ID,
-        )?,
-        child(
-            w!("BUTTON"),
-            w!("Allow"),
-            WS_TABSTOP,
-            [136, 88, 100, 28],
-            ALLOW_ID,
         )?,
     ];
     for control in controls {
@@ -195,7 +182,6 @@ fn open(requests: Receiver<Request>) -> Result<HWND> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     Tick,
-    Allow,
     Stop,
     Locked,
     Unlocked,
@@ -205,7 +191,6 @@ fn classify(message: u32, wparam: usize) -> Option<Event> {
     match message {
         WM_TIMER => Some(Event::Tick),
         // The low word is the control. A click has a zero high word.
-        WM_COMMAND if wparam == ALLOW_ID as usize => Some(Event::Allow),
         WM_COMMAND if wparam == STOP_ID as usize => Some(Event::Stop),
         WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_LOCK as usize => Some(Event::Locked),
         WM_WTSSESSION_CHANGE if wparam == WTS_SESSION_UNLOCK as usize => Some(Event::Unlocked),
@@ -218,31 +203,25 @@ fn classify(message: u32, wparam: usize) -> Option<Event> {
 /// Updating sends messages back to the window procedure, so the state must not stay borrowed.
 fn handle(window: HWND, event: Event) {
     let now = Instant::now();
-    let Some((view, new_request, server_stopped)) = UI.with_borrow_mut(|ui| {
+    let Some((view, server_stopped)) = UI.with_borrow_mut(|ui| {
         let ui = ui.as_mut()?;
-        let was_asking = ui.consent.is_asking();
         match event {
             Event::Tick => {
-                ui.consent.tick(now);
+                ui.viewing.tick();
                 match ui.requests.try_recv() {
-                    Ok(request) => ui.consent.ask(request, now),
+                    Ok(request) => ui.viewing.start(request, now),
                     Err(TryRecvError::Empty) => {}
                     Err(TryRecvError::Disconnected) => ui.server_stopped = true,
                 }
             }
-            Event::Allow => ui.consent.allow(now),
-            Event::Stop => ui.consent.stop(),
-            Event::Locked => ui.consent.lock(),
-            Event::Unlocked => ui.consent.unlock(),
+            Event::Stop => ui.viewing.stop(),
+            Event::Locked => ui.viewing.lock(),
+            Event::Unlocked => ui.viewing.unlock(),
         }
-        let view = ui.consent.view(now);
+        let view = ui.viewing.view(now);
         let changed = ui.shown.as_ref() != Some(&view);
         ui.shown = Some(view.clone());
-        Some((
-            changed.then_some(view),
-            ui.consent.is_asking() && !was_asking,
-            ui.server_stopped,
-        ))
+        Some((changed.then_some(view), ui.server_stopped))
     }) else {
         return;
     };
@@ -257,36 +236,25 @@ fn handle(window: HWND, event: Event) {
         // does not decide who may view.
         let _ = render(window, &view);
     }
-    if new_request {
-        let flash = FLASHWINFO {
-            cbSize: size_of::<FLASHWINFO>() as u32,
-            hwnd: window,
-            dwFlags: FLASHW_ALL,
-            uCount: 5,
-            dwTimeout: 0,
-        };
-        // SAFETY: the structure is initialized and the window is live.
-        let _ = unsafe { FlashWindowEx(&flash) };
-    }
 }
 
 fn render(window: HWND, view: &View) -> Result<()> {
     // SAFETY: the window and its controls are live, and the strings outlive the calls.
-    // ShowWindow and EnableWindow return the previous state, which does not matter.
+    // ShowWindow returns the previous state, which does not matter.
     unsafe {
         SetWindowTextW(
             GetDlgItem(Some(window), TEXT_ID)?,
             &HSTRING::from(&view.text),
         )?;
-        let show = |visible| if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-
-        let allow = GetDlgItem(Some(window), ALLOW_ID)?;
-        let _ = EnableWindow(allow, view.allow == Some(true));
-        let _ = ShowWindow(allow, show(view.allow.is_some()));
-
         let stop = GetDlgItem(Some(window), STOP_ID)?;
-        SetWindowTextW(stop, &HSTRING::from(view.stop.unwrap_or_default()))?;
-        let _ = ShowWindow(stop, show(view.stop.is_some()));
+        let _ = ShowWindow(
+            stop,
+            if view.can_stop {
+                SW_SHOWNOACTIVATE
+            } else {
+                SW_HIDE
+            },
+        );
     }
     Ok(())
 }
@@ -314,11 +282,10 @@ extern "system" fn window_procedure(
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
-    use std::time::Duration;
 
-    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowTextW, IDOK, IsWindow, WM_CLOSE, WTS_SESSION_LOGOFF,
+        GetForegroundWindow, GetWindowTextW, IDOK, IsWindow, IsWindowVisible, WM_CLOSE,
+        WTS_SESSION_LOGOFF,
     };
 
     use super::*;
@@ -347,32 +314,35 @@ mod tests {
 
     /// One test, because a thread can hold only one of these windows and classes are global.
     #[test]
-    fn window_follows_a_request_from_question_to_lock() {
-        let (requests, incoming) = mpsc::channel();
-        let window = open(incoming).unwrap();
-        assert!(text(window).starts_with("Nobody"));
-
-        let (request, mut permission) = Request::new(None);
-        requests.send(request).unwrap();
-        send(window, WM_TIMER, 1);
-        assert!(text(window).contains("wants to view"));
-        // SAFETY: plain queries on live windows.
-        unsafe {
-            assert_ne!(GetForegroundWindow(), window);
-            let allow = GetDlgItem(Some(window), ALLOW_ID).unwrap();
-            assert!(!IsWindowEnabled(allow).as_bool());
-        }
-
-        std::thread::sleep(Duration::from_millis(1100));
-        send(window, WM_COMMAND, ALLOW_ID as usize);
-        assert!(text(window).contains("IS VIEWING"));
-
-        send(window, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize);
-        assert!(text(window).starts_with("Nobody"));
+    fn window_follows_viewers_until_stop_and_lock() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        runtime.block_on(permission.ended());
+        let (requests, incoming) = mpsc::channel();
+        let window = open(incoming).unwrap();
+        for (message, wparam) in [
+            (WM_COMMAND, STOP_ID as usize),
+            (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize),
+        ] {
+            // SAFETY: plain queries on live windows.
+            let stop_visible =
+                || unsafe { IsWindowVisible(GetDlgItem(Some(window), STOP_ID).unwrap()).as_bool() };
+            assert!(text(window).starts_with("Nobody"));
+            assert!(!stop_visible());
+
+            let (request, mut permission) = Request::new(None);
+            requests.send(request).unwrap();
+            send(window, WM_TIMER, 1);
+            assert!(text(window).contains("IS VIEWING"));
+            assert!(stop_visible());
+            assert!(runtime.block_on(permission.granted()));
+            // SAFETY: the function has no preconditions.
+            assert_ne!(unsafe { GetForegroundWindow() }, window);
+
+            send(window, message, wparam);
+            assert!(text(window).starts_with("Nobody"));
+            runtime.block_on(permission.ended());
+        }
 
         send(window, WM_CLOSE, 0);
         // SAFETY: the function accepts any handle.

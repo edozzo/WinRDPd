@@ -55,7 +55,7 @@ pub fn display_size() -> Result<(u32, u32)> {
 /// Captures on a new thread until the receiver is dropped or Windows refuses.
 ///
 /// Windows withdraws access on lock, on the secure desktop and on display changes. All of
-/// them close the channel, and the caller must not start again without new consent.
+/// them close the channel, and the caller must not start again for the same viewer.
 pub fn start() -> mpsc::Receiver<Frame> {
     // With one slot a slow viewer delays the capture instead of filling memory.
     let (frames, receiver) = mpsc::channel(1);

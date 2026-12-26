@@ -8,7 +8,7 @@ use tokio::time::{sleep, timeout};
 
 use super::client::Client;
 use super::*;
-use crate::consent::Consent;
+use crate::viewing::Viewing;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Neither side is a multiple of four, which bitmap encodings must pad.
@@ -45,12 +45,11 @@ impl Lab {
         Client::log_in(self.address, &self.public_key, USERNAME, password, size).await
     }
 
-    /// Waits for the server to ask, and hands the request to a new window state.
-    async fn asked(&self) -> Consent {
-        let mut consent = Consent::new();
-        consent.ask(self.next_request().await, Instant::now());
-        assert!(consent.is_asking());
-        consent
+    /// Waits for the server to ask, and admits the viewer.
+    async fn admit(&self) -> Viewing {
+        let mut viewing = Viewing::new();
+        viewing.start(self.next_request().await, Instant::now());
+        viewing
     }
 
     async fn next_request(&self) -> Request {
@@ -65,11 +64,6 @@ impl Lab {
     fn captures(&self) -> usize {
         self.captures.load(Ordering::Relaxed)
     }
-}
-
-fn allow(consent: &mut Consent) {
-    // The window ignores the button for a moment, which tests need not wait for.
-    consent.allow(Instant::now() + Duration::from_secs(2));
 }
 
 /// Reads until the picture arrives, and checks its color and size.
@@ -145,10 +139,10 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
 }
 
 #[tokio::test]
-async fn nothing_is_captured_before_the_user_agrees() {
+async fn nothing_is_captured_before_the_window_admits_the_viewer() {
     with_server(async |lab| {
         let mut client = lab.connect().await;
-        let mut consent = lab.asked().await;
+        let request = lab.next_request().await;
         // The client reads for a while and gets no image.
         let _ = timeout(Duration::from_millis(500), wait_for_disconnect(&mut client)).await;
         assert_eq!(lab.captures(), 0);
@@ -160,7 +154,8 @@ async fn nothing_is_captured_before_the_user_agrees() {
                 .all(|pixel| pixel[..3] == [0; 3])
         );
 
-        allow(&mut consent);
+        let mut viewing = Viewing::new();
+        viewing.start(request, Instant::now());
         see_picture(&mut client).await;
         assert_eq!(lab.captures(), 1);
     })
@@ -168,16 +163,15 @@ async fn nothing_is_captured_before_the_user_agrees() {
 }
 
 #[tokio::test]
-async fn refused_client_is_disconnected_and_the_next_one_must_ask_again() {
+async fn refused_client_is_disconnected_and_a_later_one_is_admitted() {
     with_server(async |lab| {
         let mut client = lab.connect().await;
-        lab.asked().await.stop();
+        drop(lab.next_request().await);
         wait_for_disconnect(&mut client).await;
         assert_eq!(lab.captures(), 0);
 
         let mut client = lab.connect().await;
-        let mut consent = lab.asked().await;
-        allow(&mut consent);
+        let _viewing = lab.admit().await;
         see_picture(&mut client).await;
     })
     .await;
@@ -186,12 +180,11 @@ async fn refused_client_is_disconnected_and_the_next_one_must_ask_again() {
 #[tokio::test]
 async fn stopping_and_locking_disconnect_the_viewer() {
     with_server(async |lab| {
-        for end in [Consent::stop, Consent::lock] {
+        for end in [Viewing::stop, Viewing::lock] {
             let mut client = lab.connect().await;
-            let mut consent = lab.asked().await;
-            allow(&mut consent);
+            let mut viewing = lab.admit().await;
             see_picture(&mut client).await;
-            end(&mut consent);
+            end(&mut viewing);
             wait_for_disconnect(&mut client).await;
         }
     })
@@ -201,9 +194,8 @@ async fn stopping_and_locking_disconnect_the_viewer() {
 #[tokio::test]
 async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
     let (request, permission) = Request::new(None);
-    let mut consent = Consent::new();
-    consent.ask(request, Instant::now());
-    allow(&mut consent);
+    let mut viewing = Viewing::new();
+    viewing.start(request, Instant::now());
     let (sender, frames) = mpsc::channel(1);
     let frame = Frame {
         width: 1,
@@ -219,7 +211,7 @@ async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
         disconnect: None,
         ended: false,
     };
-    consent.stop();
+    viewing.stop();
     assert!(updates.next_update().await.unwrap().is_none());
 }
 
@@ -227,8 +219,7 @@ async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
 async fn losing_the_desktop_disconnects_the_viewer() {
     with_server(async |lab| {
         let mut client = lab.connect().await;
-        let mut consent = lab.asked().await;
-        allow(&mut consent);
+        let _viewing = lab.admit().await;
         see_picture(&mut client).await;
         lab.frames.lock().unwrap().take();
         wait_for_disconnect(&mut client).await;
@@ -238,27 +229,26 @@ async fn losing_the_desktop_disconnects_the_viewer() {
 }
 
 #[tokio::test]
-async fn question_disappears_when_the_viewer_leaves() {
+async fn window_notices_when_the_viewer_leaves() {
     with_server(async |lab| {
         let client = lab.connect().await;
-        let mut consent = lab.asked().await;
+        let mut viewing = lab.admit().await;
         drop(client);
-        while consent.is_asking() {
+        while viewing.view(Instant::now()).can_stop {
             sleep(Duration::from_millis(10)).await;
-            consent.tick(Instant::now());
+            viewing.tick();
         }
-        assert_eq!(lab.captures(), 0);
     })
     .await;
 }
 
 #[tokio::test]
-async fn wrong_password_does_not_bother_the_user() {
+async fn wrong_password_never_reaches_the_window() {
     with_server(async |lab| {
         assert!(lab.log_in("wrong").await.is_err());
         // A later login works, and its request is the only one.
         let _client = lab.connect().await;
-        lab.asked().await;
+        lab.next_request().await;
         assert!(lab.requests.try_recv().is_err());
     })
     .await;

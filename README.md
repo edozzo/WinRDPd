@@ -2,7 +2,7 @@
 
 WinRDPd is a proposed open-source native Windows RDP server in Rust. It must work without Microsoft Remote Desktop Services (RDS), TermService or their licensing services. The first goal is a view-only shadow server built on IronRDP.
 
-**Early version, for a lab only.** `winrdpd serve` shows the desktop of the user who runs it to one viewer, without keyboard or mouse control, and asks for consent at each connection. It installs no service. [ADR 0001](docs/adr/0001-view-only-shadow-server.md) describes the project and its decisions. Independent interactive Windows sessions remain an open research question.
+**Early version, for a lab only.** `winrdpd serve` shows the desktop of the user who runs it to one viewer, without keyboard or mouse control. Whoever logs in with the password it prints sees the desktop at once. It installs no service. [ADR 0001](docs/adr/0001-view-only-shadow-server.md) describes the project and its decisions. Independent interactive Windows sessions remain an open research question.
 
 ## Build locally
 
@@ -21,7 +21,7 @@ The first build downloads and compiles the dependencies.
 cargo run --locked --release -- serve
 ```
 
-This listens on **every IPv4 interface**, port 3390, and prints a disposable login. A window asks before anyone sees the screen, shows who is viewing and lets you stop. Closing it stops the server. Windows Firewall may block other computers until you add a rule.
+This listens on **every IPv4 interface**, port 3390, and prints a disposable login. A window shows who is viewing and lets you stop. Closing it stops the server. Windows Firewall may block other computers until you add a rule.
 
 ## Run the experiments
 

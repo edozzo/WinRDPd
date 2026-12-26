@@ -5,8 +5,8 @@
 //! the window thread fails closed.
 
 mod capture;
-mod consent;
 mod server;
+mod viewing;
 mod window;
 
 use std::error::Error;
