@@ -16,7 +16,7 @@ use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 use tokio::net::TcpStream;
 
 pub struct Client {
-    framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
+    pub framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
     stage: ActiveStage,
     pub image: DecodedImage,
 }

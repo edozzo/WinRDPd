@@ -19,13 +19,19 @@ impl Request {
     }
 }
 
-/// The viewer's side of a [`Request`]. Both methods are cancel safe.
+/// The viewer's side of a [`Request`]. Its methods are cancel safe.
+#[derive(Clone)]
 pub struct Permission(watch::Receiver<bool>);
 
 impl Permission {
     /// Waits for the answer.
     pub async fn granted(&mut self) -> bool {
         self.0.wait_for(|allowed| *allowed).await.is_ok()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        // A withdrawn permission keeps its last value.
+        *self.0.borrow() && self.0.has_changed().is_ok()
     }
 
     /// Waits until the permission is withdrawn.
@@ -87,8 +93,7 @@ impl Viewing {
     pub fn view(&self, now: Instant) -> View {
         match &self.current {
             None => View {
-                text: "Nobody is viewing this screen.\n\nClose this window to stop the server."
-                    .to_owned(),
+                text: "Nobody is connected.\n\nClose this window to stop the server.".to_owned(),
                 can_stop: false,
             },
             Some((request, since)) => {
@@ -97,7 +102,7 @@ impl Viewing {
                     // The first image Windows delivers is blank, and the next one comes only when
                     // the screen changes. The running time makes it change every second.
                     text: format!(
-                        "{} IS VIEWING THIS SCREEN.\n\nTime: {}:{:02}",
+                        "{} CONTROLS THIS COMPUTER.\n\nTime: {}:{:02}",
                         request.viewer,
                         seconds / 60,
                         seconds % 60
@@ -132,7 +137,7 @@ mod tests {
     fn view_names_the_viewer_and_changes_every_second() {
         let (viewing, _permission, now) = viewing();
         let text = |seconds| viewing.view(now + Duration::from_secs(seconds)).text;
-        assert!(text(0).starts_with("192.0.2.7 IS VIEWING"));
+        assert!(text(0).starts_with("192.0.2.7 CONTROLS"));
         assert!(text(0).ends_with("Time: 0:00"));
         assert!(text(1).ends_with("Time: 0:01"));
         assert!(text(61).ends_with("Time: 1:01"));

@@ -4,10 +4,15 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use ironrdp_pdu::input::MousePdu;
+use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+use ironrdp_pdu::input::mouse::PointerFlags;
+use ironrdp_tokio::FramedWrite as _;
 use tokio::time::{sleep, timeout};
 
 use super::client::Client;
 use super::*;
+use crate::input::{Action, Held};
 use crate::viewing::Viewing;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -17,6 +22,8 @@ const SIZE: (u32, u32) = (1022, 767);
 const COLOR: [u8; 4] = [255, 0, 128, 0];
 
 struct Lab {
+    /// Input that would have reached Windows.
+    actions: Arc<std::sync::Mutex<Vec<Action>>>,
     address: SocketAddr,
     password: String,
     public_key: Vec<u8>,
@@ -114,10 +121,14 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
         },
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let mut server = build(address, password.clone(), sender, screen).unwrap();
+    let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&actions);
+    let control = Control::new(move |new| log.lock().unwrap().extend_from_slice(new));
+    let mut server = build(address, password.clone(), sender, screen, control).unwrap();
     let handle = server.rdp.handle().clone();
     let client = async {
         scenario(Lab {
+            actions,
             address: handle.local_addr().await.unwrap().unwrap(),
             password,
             public_key: server.public_key,
@@ -191,6 +202,66 @@ async fn stopping_and_locking_disconnect_the_viewer() {
     .await;
 }
 
+async fn send(client: &mut Client, events: &[FastPathInputEvent]) {
+    for pdu in ironrdp_session::encode_fastpath_input(events).unwrap() {
+        client.framed.write_all(&pdu).await.unwrap();
+    }
+}
+
+fn key(code: u8, down: bool) -> FastPathInputEvent {
+    let flags = if down {
+        KeyboardFlags::empty()
+    } else {
+        KeyboardFlags::RELEASE
+    };
+    FastPathInputEvent::KeyboardEvent(flags, code)
+}
+
+fn left_button(x: u16, y: u16, down: bool) -> FastPathInputEvent {
+    let mut flags = PointerFlags::LEFT_BUTTON;
+    flags.set(PointerFlags::DOWN, down);
+    FastPathInputEvent::MouseEvent(MousePdu {
+        flags,
+        number_of_wheel_rotation_units: 0,
+        x_position: x,
+        y_position: y,
+    })
+}
+
+#[tokio::test]
+async fn input_passes_only_while_the_viewer_is_admitted() {
+    with_server(async |lab| {
+        const A: Held = Held::Key {
+            code: 0x1E,
+            extended: false,
+        };
+        let mut client = lab.connect().await;
+        let request = lab.next_request().await;
+        send(&mut client, &[key(0x30, true)]).await;
+        let _ = timeout(Duration::from_millis(300), wait_for_disconnect(&mut client)).await;
+        assert_eq!(*lab.actions.lock().unwrap(), []);
+
+        let mut viewing = Viewing::new();
+        viewing.start(request, Instant::now());
+        see_picture(&mut client).await;
+        send(&mut client, &[key(0x1E, true)]).await;
+        while lab.actions.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*lab.actions.lock().unwrap(), [Action::Down(A)]);
+
+        viewing.stop();
+        wait_for_disconnect(&mut client).await;
+        assert_eq!(
+            *lab.actions.lock().unwrap(),
+            [Action::Down(A), Action::Up(A)]
+        );
+    })
+    .await;
+}
+
+mod desktop;
+
 #[tokio::test]
 async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
     let (request, permission) = Request::new(None);
@@ -204,6 +275,7 @@ async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
     };
     assert!(sender.try_send(frame).is_ok());
     let mut updates = Updates {
+        input: None,
         permission,
         size: checked_size((1, 1)).unwrap(),
         capture: || unreachable!("already capturing"),

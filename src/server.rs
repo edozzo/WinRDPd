@@ -22,6 +22,7 @@ use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 
 use crate::capture::{self, BYTES_PER_PIXEL, Frame};
+use crate::input::{self, Control, Session};
 use crate::viewing::{Permission, Request};
 
 pub const USERNAME: &str = "winrdpd";
@@ -56,7 +57,13 @@ pub fn run(
         .build()
         .map_err(Into::into)
         .and_then(|runtime| {
-            let mut server = build(address, password, requests, screen)?;
+            let mut server = build(
+                address,
+                password,
+                requests,
+                screen,
+                Control::new(input::send),
+            )?;
             tokio::task::LocalSet::new().block_on(&runtime, server.rdp.run())?;
             Ok(())
         });
@@ -83,6 +90,7 @@ fn build<S, C>(
     password: String,
     requests: std::sync::mpsc::Sender<Request>,
     screen: Screen<S, C>,
+    control: Control,
 ) -> Result<Server, Box<dyn Error>>
 where
     S: Fn() -> Result<(u32, u32), String> + Send + 'static,
@@ -108,12 +116,13 @@ where
     let mut rdp = RdpServer::builder()
         .with_addr(address)
         .with_hybrid(TlsAcceptor::from(Arc::new(tls)), public_key.clone())
-        .with_no_input()
+        .with_input_handler(control.clone())
         .with_display_handler(Display {
             screen,
             size,
             viewer,
             requests,
+            control,
             disconnect: Arc::clone(&disconnect),
         })
         // Without optional codecs, updates use the baseline lossless bitmap encoding.
@@ -175,6 +184,7 @@ struct Display<S, C> {
     size: Size,
     viewer: watch::Receiver<Option<SocketAddr>>,
     requests: std::sync::mpsc::Sender<Request>,
+    control: Control,
     disconnect: Arc<OnceLock<ErrorInfoDisconnectHandle>>,
 }
 
@@ -204,6 +214,7 @@ where
         // Without a window nobody can answer. The dropped request then refuses the client.
         let _ = self.requests.send(request);
         Ok(Box::new(Updates {
+            input: Some(self.control.begin(permission.clone(), self.size)),
             permission,
             size: self.size,
             capture: self.screen.capture.clone(),
@@ -219,6 +230,8 @@ where
 }
 
 struct Updates<C> {
+    /// Input passes only while this exists.
+    input: Option<Session>,
     permission: Permission,
     size: Size,
     capture: C,
@@ -265,8 +278,9 @@ where
                 return Ok(Some(image));
             }
             self.ended = true;
-            // Stops the capture.
+            // Stops the capture and releases held keys.
             self.frames = None;
+            self.input = None;
             // Without a reason, a client may take the end for a network fault and reconnect by
             // itself right after the user stopped it.
             let reason =

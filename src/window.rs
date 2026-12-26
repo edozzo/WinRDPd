@@ -1,4 +1,4 @@
-//! The window that shows who is viewing and lets the local user stop it.
+//! The window that shows who is connected and lets the local user stop it.
 
 #![allow(unsafe_code, reason = "windows are only reachable through FFI")]
 
@@ -333,7 +333,7 @@ mod tests {
             let (request, mut permission) = Request::new(None);
             requests.send(request).unwrap();
             send(window, WM_TIMER, 1);
-            assert!(text(window).contains("IS VIEWING"));
+            assert!(text(window).contains("CONTROLS THIS"));
             assert!(stop_visible());
             assert!(runtime.block_on(permission.granted()));
             // SAFETY: the function has no preconditions.

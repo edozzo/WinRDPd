@@ -1,13 +1,13 @@
 # Threat model
 
-Status — draft for human review, 2026-12-26. Scope: the view-only shadow server of [ADR 0001](adr/0001-view-only-shadow-server.md). Revise this page before each milestone that adds a capability.
+Status — draft for human review, 2026-12-26. Scope: the shadow server of [ADR 0001](adr/0001-view-only-shadow-server.md) and [ADR 0002](adr/0002-viewer-control.md). Revise this page before each milestone that adds a capability.
 
 ## Assets
 
 | Asset | Why it matters |
 | --- | --- |
 | Desktop content | May show any data the logged-in user can see. |
-| Input control | Equals acting as the logged-in user. Not implemented. |
+| Input control | Equals acting as the logged-in user. |
 | Client password | CredSSP delegates it to the server in recoverable form. |
 | TLS private key | Lets an attacker impersonate the server and receive delegated passwords. |
 | Availability of the local session | Remote access must not disturb the local user. |
@@ -16,7 +16,7 @@ Status — draft for human review, 2026-12-26. Scope: the view-only shadow serve
 
 1. **Network to server process.** Every byte is untrusted, including after authentication.
 2. **Authenticated account to authorized viewer.** A valid Windows account is not permission to view this desktop.
-3. **Viewer to local user.** The password decides who may view. The user at the desktop sees who is viewing and can stop it at any time.
+3. **Viewer to local user.** The password decides who may view and control. The user at the desktop sees who is connected and can stop it at any time.
 4. **Server process to Windows.** The process runs as the user whose desktop it shows, without elevation. The secure desktop stays out of reach.
 
 An administrator, or malware already running as the user, is out of scope: both can read the desktop without WinRDPd.
@@ -36,7 +36,8 @@ An administrator, or malware already running as the user, is out of scope: both 
 | Stalled handshake | 10 s negotiation limit. Upstream limits finalization to 30 s. | Negotiation tested |
 | Panic on malformed input | Never build with `panic = "abort"`: upstream relies on catching panics in CredSSP parsers. Keep fuzzing, and run the regression tests in release builds too. | Two cases tested in the synthetic server |
 | Memory exhaustion | Produce frames on demand. Bound every producer that feeds the unbounded upstream event queue. | One captured image waits at most |
-| Input through an optional channel | IronRDP always registers the AInput and Echo channels. Keep the input handler empty in view-only mode. | Empty handler, no dedicated test |
+| Input outside a session | One handler receives the input of every channel, including AInput. It passes only while the viewer is admitted, and held keys are released at the end. | Tested in `winrdpd`, AInput not tested separately |
+| Input to privileged programs | Windows blocks it while `winrdpd` runs without elevation. Do not run it elevated without need. | Relies on Windows, not tested |
 | Secrets in logs | At debug level, IronRDP logs CredSSP messages with NTLM tokens. Never enable debug or trace output for its acceptor and sspi crates. | No log subscriber is installed |
 | TLS secrets on disk | `TlsIdentityCtx::make_acceptor` honors `SSLKEYLOGFILE`. Build the TLS configuration directly. | Done in the synthetic server |
 

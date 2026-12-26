@@ -1,14 +1,15 @@
-# ADR 0001: View-only shadow server
+# ADR 0001: Shadow server
 
 - Status: accepted in part. The table under [Decisions](#decisions) tells what the maintainer accepted and what still awaits review.
 - Date: 2026-12-26
 - Scope: the first usable version, milestone M5 of the [roadmap](../roadmap.md)
+- Changed by: [ADR 0002](0002-viewer-control.md), which adds keyboard and mouse control
 
 ## The project
 
 WinRDPd lets someone view the desktop of a Windows user from another computer with a normal RDP client. It is written in Rust and is open source. It must work without Remote Desktop Services, TermService or their licensing services, and must never modify or bypass Microsoft licensing.
 
-The first version shows the desktop of the user who runs it, to one viewer, without keyboard or mouse control. Separate Windows sessions for several users stay a [research goal](../roadmap.md#research), because no documented way to create them without RDS is known.
+The first version shares the desktop of the user who runs it with one client. Separate Windows sessions for several users stay a [research goal](../roadmap.md#research), because no documented way to create them without RDS is known.
 
 For now the project is private. It runs in a virtual machine used only for this work.
 
@@ -26,7 +27,7 @@ Experiments on Windows Server 2022, with TermService stopped, showed that:
 | # | Decision | State |
 | --- | --- | --- |
 | 1 | Do not depend on RDS or TermService. | Accepted by the maintainer |
-| 2 | Start with a view-only shadow server. Client input is discarded. | Accepted by the maintainer |
+| 2 | Start with a view-only shadow server. Client input is discarded. | Accepted, then replaced by [ADR 0002](0002-viewer-control.md) |
 | 3 | A login with the password is enough. Nobody has to accept the connection. | Accepted by the maintainer after the first live test |
 | 4 | A screen lock disconnects the viewer, who can log in again after the unlock. | Proposed |
 | 5 | Listen on every IPv4 interface, port 3390. | Accepted by the maintainer, for the dedicated virtual machine |
@@ -85,6 +86,6 @@ The window owns the permission, and the server only holds the receiving end. Sto
 
 ## Validation
 
-Automated tests cover the viewing rules, the window, and the server over loopback with a fake screen. The [roadmap](../roadmap.md#m5-view-only-shadow-server) lists the results and the manual checks that are still open. The [threat model](../threat-model.md) lists the controls.
+Automated tests cover the viewing rules, the window, and the server over loopback with a fake screen. The [roadmap](../roadmap.md#m5-shadow-server) lists the results and the manual checks that are still open. The [threat model](../threat-model.md) lists the controls.
 
-Review this decision before allowing input, Windows accounts, or use outside the dedicated virtual machine.
+Review this decision before allowing Windows accounts, or use outside the dedicated virtual machine.

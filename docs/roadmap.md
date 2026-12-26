@@ -79,7 +79,7 @@ Not covered: a completed CredSSP exchange, the Windows CredSSP backend, TLS reco
 
 ## In progress
 
-### M5. View-only shadow server
+### M5. Shadow server
 
 The question: can the previous results form a server that shows the desktop safely to one viewer? `winrdpd serve` implements it. [ADR 0001](adr/0001-view-only-shadow-server.md) explains the design.
 
@@ -102,6 +102,18 @@ A client on the same machine that covers the whole screen shows a blank picture,
 Still to check by hand: a lock during viewing, whether mstsc reconnects by itself after Stop, and long sessions.
 
 The negotiation limit stays at 10 seconds. A client may need a second attempt if its user types the password slowly.
+
+### M6. Keyboard and mouse
+
+A client can control the desktop, as described in [ADR 0002](adr/0002-viewer-control.md). An automated run on the real desktop clicked into a text box, typed "aB" and released Shift when the viewer was stopped. In a release build the first picture arrived 0.15 to 0.23 seconds after the login, in three runs.
+
+Still to check: mstsc and FreeRDP as clients, other keyboard layouts, the wheel and extended keys on the real desktop.
+
+## Next
+
+### M7. Can the console be reached before login and across users?
+
+Today the server shares only the desktop of the user who starts it. The question is whether a service can show the login screen and then the desktop of whichever user logs in at the console, without TermService. Start with a local experiment without a network listener, because such a service needs SYSTEM rights.
 
 ## Research
 

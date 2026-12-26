@@ -1,10 +1,11 @@
-//! View-only RDP server for the desktop of the user who runs it.
+//! RDP server for the desktop of the user who runs it.
 //!
 //! The window lives on the main thread and owns every permission. The server runs on its
 //! own thread and can only ask. Dropping a permission ends the viewing, so any failure of
 //! the window thread fails closed.
 
 mod capture;
+mod input;
 mod server;
 mod viewing;
 mod window;
