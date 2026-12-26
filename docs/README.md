@@ -1,6 +1,6 @@
 # Windows feasibility assessment
 
-Status — research, updated 2026-12-26. Two local experiments have run. The [roadmap](roadmap.md) records their results and the next steps. The [threat model](threat-model.md) lists required controls. Upstream links track evolving code. `Cargo.lock` pins the versions the experiments use.
+Status — research, updated 2026-12-26. The [roadmap](roadmap.md) records the results of the experiments and the next steps. The [threat model](threat-model.md) lists required controls. Upstream links track evolving code. `Cargo.lock` pins the versions the experiments use.
 
 ## Fundamental requirement
 

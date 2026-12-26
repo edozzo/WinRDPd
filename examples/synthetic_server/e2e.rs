@@ -9,20 +9,18 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ironrdp_connector::{
-    ClientConnector, Config, ConnectionOutcome, ConnectionResult, ConnectorErrorKind,
-    ConnectorResult, Credentials, DesktopSize,
+    ClientConnector, Config, ConnectorErrorKind, ConnectorResult, DesktopSize,
 };
-use ironrdp_graphics::image_processing::PixelFormat;
-use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp_pdu::nego::FailureCode;
-use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
-use ironrdp_session::image::DecodedImage;
-use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
-use ironrdp_tokio::reqwest::ReqwestNetworkClient;
-use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+use ironrdp_tokio::TokioFramed;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+
+#[path = "../../tests/support/client.rs"]
+mod client;
+
+use client::Client;
 
 use crate::display::{BIT_WIDTH, COUNTER_BITS, COUNTER_TOP, HEIGHT, WIDTH};
 use crate::server::{self, Authentication, NEGOTIATION_TIMEOUT, USERNAME};
@@ -30,6 +28,10 @@ use crate::windows_auth::{Sid, SingleAccountPolicy};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECTS: usize = 10;
+const SIZE: DesktopSize = DesktopSize {
+    width: WIDTH.get(),
+    height: HEIGHT.get(),
+};
 
 struct Lab {
     address: SocketAddr,
@@ -74,82 +76,19 @@ async fn run_scenario(
         .expect("scenario timed out");
 }
 
-struct Client {
-    framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
-    stage: ActiveStage,
-    image: DecodedImage,
-}
-
 impl Client {
     async fn connect(lab: &Lab, password: &str) -> ConnectorResult<Self> {
         Self::connect_as(lab, USERNAME, password).await
     }
 
     async fn connect_as(lab: &Lab, username: &str, password: &str) -> ConnectorResult<Self> {
-        let tcp = TcpStream::connect(lab.address).await.unwrap();
-        let mut connector = ClientConnector::new(
-            client_config(username, password, true),
-            tcp.local_addr().unwrap(),
-        );
-        let mut framed = TokioFramed::new(tcp);
-        let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
-
-        let (tls, certificate) = ironrdp_tls::upgrade_with_certificate_validation(
-            framed.into_inner_no_leftover(),
-            "localhost",
-            ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
-        )
-        .await
-        .unwrap();
-        let public_key = ironrdp_tls::extract_tls_server_public_key(&certificate)
-            .unwrap()
-            .to_vec();
-        // The certificate is self-signed, so the client pins its key before logging in.
-        assert_eq!(public_key, lab.public_key);
-
-        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
-        let mut framed = TokioFramed::new(tls);
-        let result = ironrdp_tokio::connect_finalize(
-            upgraded,
-            connector,
-            &mut framed,
-            &mut ReqwestNetworkClient::new(),
-            "localhost".into(),
-            public_key,
-            None,
-        )
-        .await
-        .and_then(ConnectionOutcome::into_connected)?;
-
-        let image = DecodedImage::new(
-            PixelFormat::RgbA32,
-            result.desktop_size.width,
-            result.desktop_size.height,
-        );
-        Ok(Self {
-            framed,
-            stage: active_stage(result),
-            image,
-        })
+        Self::log_in(lab.address, &lab.public_key, username, password, SIZE).await
     }
 
     /// Processes server output until the displayed counter differs from `previous`.
     async fn next_counter(&mut self, previous: u32) -> u32 {
         loop {
-            let (action, payload) = self.framed.read_pdu().await.unwrap();
-            let outputs = self
-                .stage
-                .process(&mut self.image, action, &payload, None)
-                .unwrap();
-            for output in outputs {
-                match output {
-                    ActiveStageOutput::ResponseFrame(frame) => {
-                        self.framed.write_all(&frame).await.unwrap();
-                    }
-                    ActiveStageOutput::Terminate(reason) => panic!("session ended: {reason:?}"),
-                    _ => {}
-                }
-            }
+            self.read().await.expect("session ended");
             let counter = self.displayed_counter();
             if counter != previous {
                 return counter;
@@ -186,76 +125,8 @@ async fn connect_until_credssp(lab: &Lab, config: Config) -> ironrdp_tls::TlsStr
     .0
 }
 
-fn active_stage(result: ConnectionResult) -> ActiveStage {
-    ActiveStageBuilder {
-        static_channels: result.static_channels,
-        user_channel_id: result.user_channel_id,
-        io_channel_id: result.io_channel_id,
-        message_channel_id: result.message_channel_id,
-        share_id: result.share_id,
-        compression_type: result.compression_type,
-        enable_server_pointer: result.enable_server_pointer,
-        pointer_software_rendering: result.pointer_software_rendering,
-    }
-    .build()
-}
-
-#[expect(deprecated, reason = "a Config literal must name every field")]
 fn client_config(username: &str, password: &str, enable_credssp: bool) -> Config {
-    Config {
-        credentials: Credentials::UsernamePassword {
-            username: username.to_owned(),
-            password: password.to_owned(),
-        },
-        domain: None,
-        enable_tls: !enable_credssp,
-        enable_credssp,
-        enable_standard_rdp_security: false,
-        desktop_size: DesktopSize {
-            width: WIDTH.get(),
-            height: HEIGHT.get(),
-        },
-        monitor_layout: None,
-        desktop_scale_factor: 0,
-        desktop_physical_size: None,
-        desktop_orientation: None,
-        device_scale_factor: None,
-        monitor_extended_layout: None,
-        relative_mouse_input: false,
-        client_build: 0,
-        client_name: "winrdpd-test".to_owned(),
-        keyboard_type: KeyboardType::IBM_ENHANCED,
-        keyboard_subtype: 0,
-        keyboard_functional_keys_count: 12,
-        keyboard_layout: 0,
-        connection_type: ConnectionType::Lan,
-        ime_file_name: String::new(),
-        bitmap: None,
-        dig_product_id: String::new(),
-        client_dir: String::new(),
-        alternate_shell: String::new(),
-        work_dir: String::new(),
-        remote_application_mode: false,
-        rail_support_level: RailSupportLevel::empty(),
-        platform: MajorPlatformType::WINDOWS,
-        hardware_id: None,
-        request_data: None,
-        autologon: false,
-        enable_audio_playback: false,
-        enable_audio_capture: false,
-        redirect_multiple_audio_devices: false,
-        audio_playback_mode: None,
-        license_cache: None,
-        compression_type: None,
-        enable_server_pointer: false,
-        pointer_software_rendering: true,
-        multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
-        rdp_version: RdpVersion::V5_PLUS,
-        performance_flags: Default::default(),
-        timezone_info: Default::default(),
-        dynamic_time_zone: None,
-    }
+    client::config(username, password, enable_credssp, SIZE)
 }
 
 #[tokio::test]

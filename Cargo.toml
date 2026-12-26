@@ -15,25 +15,26 @@ undocumented_unsafe_blocks = "warn"
 unwrap_used = "warn"
 
 [dependencies]
-
-# Experiments only. The winrdpd binary links none of these.
-[dev-dependencies]
 async-trait = "0.1"
-bytes = "1"
 getrandom = "0.3"
-ironrdp-connector = "0.14"
-ironrdp-graphics = "0.12"
 ironrdp-pdu = "0.12"
 ironrdp-server = { version = "0.15", default-features = false, features = ["rustls-aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+# Tests and experiments only.
+[dev-dependencies]
+bytes = "1"
+ironrdp-connector = "0.14"
+ironrdp-graphics = "0.12"
 ironrdp-session = "0.15"
 ironrdp-tls = { version = "0.3.2", features = ["rustls-aws-lc-rs"] }
 ironrdp-tokio = { version = "0.14", features = ["reqwest"] }
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 sha2 = "0.11"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -45,6 +46,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

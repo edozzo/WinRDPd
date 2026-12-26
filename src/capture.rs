@@ -1,0 +1,274 @@
+//! Images of the primary display, through DXGI desktop duplication.
+
+#![allow(
+    unsafe_code,
+    reason = "Direct3D and DXGI are only reachable through FFI"
+)]
+
+use std::thread;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+};
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::core::{Error, Interface, Result};
+
+pub const BYTES_PER_PIXEL: usize = 4;
+
+/// Also bounds how long a capture outlives its viewer.
+const FRAME_TIMEOUT_MS: u32 = 250;
+/// At most 20 images per second, to leave the processor to the local user.
+const FRAME_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Blue, green, red and an unused byte for each pixel, without padding between rows.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Returns the width and height of the primary display without capturing it.
+pub fn display_size() -> Result<(u32, u32)> {
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: the structure is a live local that declares its size. No name means the
+    // primary display.
+    unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }.ok()?;
+    Ok((mode.dmPelsWidth, mode.dmPelsHeight))
+}
+
+/// Captures on a new thread until the receiver is dropped or Windows refuses.
+///
+/// Windows withdraws access on lock, on the secure desktop and on display changes. All of
+/// them close the channel, and the caller must not start again without new consent.
+pub fn start() -> mpsc::Receiver<Frame> {
+    // With one slot a slow viewer delays the capture instead of filling memory.
+    let (frames, receiver) = mpsc::channel(1);
+    thread::spawn(move || {
+        if let Err(error) = capture_until_closed(&frames) {
+            println!("capture ended: {error}");
+        }
+    });
+    receiver
+}
+
+fn capture_until_closed(frames: &mpsc::Sender<Frame>) -> Result<()> {
+    let duplicator = Duplicator::primary()?;
+    while !frames.is_closed() {
+        if let Some(frame) = duplicator.next_frame()? {
+            // An error means that the viewer left, which the loop condition detects.
+            let _ = frames.blocking_send(frame);
+            thread::sleep(FRAME_INTERVAL);
+        }
+    }
+    Ok(())
+}
+
+struct Duplicator {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    duplication: IDXGIOutputDuplication,
+}
+
+impl Duplicator {
+    fn primary() -> Result<Self> {
+        // SAFETY: the function has no preconditions, and the result is checked.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
+        // The first output of the first adapter shows the primary display.
+        // SAFETY: the factory is a live COM object. Any index is valid input.
+        let adapter = unsafe { factory.EnumAdapters1(0) }?;
+        // SAFETY: the adapter is a live COM object. Any index is valid input.
+        let output: IDXGIOutput1 = unsafe { adapter.EnumOutputs(0) }?.cast()?;
+        let (device, context) = create_device(&adapter)?;
+        // SAFETY: the device was created from the adapter that owns this output.
+        let duplication = unsafe { output.DuplicateOutput(&device) }?;
+        // SAFETY: the duplication interface is live.
+        let rotation = unsafe { duplication.GetDesc() }.Rotation;
+        if ![DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED].contains(&rotation) {
+            return Err(DXGI_ERROR_UNSUPPORTED.into());
+        }
+        Ok(Self {
+            device,
+            context,
+            duplication,
+        })
+    }
+
+    /// Waits briefly for a new image. `None` means that nothing but the pointer changed.
+    fn next_frame(&self) -> Result<Option<Frame>> {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        // SAFETY: both out pointers refer to locals that outlive the call.
+        let acquired = unsafe {
+            self.duplication
+                .AcquireNextFrame(FRAME_TIMEOUT_MS, &mut info, &mut resource)
+        };
+        match acquired {
+            Ok(()) => {}
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let frame = if info.LastPresentTime == 0 {
+            Ok(None)
+        } else {
+            resource
+                .ok_or_else(Error::empty)
+                .and_then(|resource| self.read(&resource))
+                .map(Some)
+        };
+        // SAFETY: a frame was acquired above and has not been released yet.
+        let released = unsafe { self.duplication.ReleaseFrame() };
+        let frame = frame?;
+        released?;
+        Ok(frame)
+    }
+
+    fn read(&self, resource: &IDXGIResource) -> Result<Frame> {
+        let desktop: ID3D11Texture2D = resource.cast()?;
+        let mut description = D3D11_TEXTURE2D_DESC::default();
+        // SAFETY: the out pointer refers to a local that outlives the call.
+        unsafe { desktop.GetDesc(&mut description) };
+        // The lengths computed below assume four bytes per pixel.
+        if description.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(DXGI_ERROR_UNSUPPORTED.into());
+        }
+        description.Usage = D3D11_USAGE_STAGING;
+        description.BindFlags = 0;
+        description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        description.MiscFlags = 0;
+
+        let mut staging = None;
+        // SAFETY: the description is initialized and the out pointer is a live local.
+        unsafe {
+            self.device
+                .CreateTexture2D(&description, None, Some(&mut staging))
+        }?;
+        let staging = staging.ok_or_else(Error::empty)?;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: both textures belong to this device and share size and format. The
+        // staging texture allows CPU reads.
+        unsafe {
+            self.context.CopyResource(&staging, &desktop);
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }?;
+
+        let (width, height) = (description.Width, description.Height);
+        let pixels = mapped_len(width, height, mapped.RowPitch)
+            .filter(|_| !mapped.pData.is_null())
+            .map(|length| {
+                // SAFETY: a successful Map exposes `height` rows spaced by `RowPitch`, and
+                // `length` stops at the last pixel. The slice is dropped before Unmap.
+                let mapped_rows =
+                    unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), length) };
+                without_padding(mapped_rows, width, mapped.RowPitch)
+            });
+        // SAFETY: the subresource was mapped above and no borrow of it remains.
+        unsafe { self.context.Unmap(&staging, 0) };
+
+        Ok(Frame {
+            width,
+            height,
+            pixels: pixels.ok_or_else(Error::empty)?,
+        })
+    }
+}
+
+fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    let mut device = None;
+    let mut context = None;
+    // SAFETY: the out pointers refer to locals that outlive the call. An explicit
+    // adapter requires D3D_DRIVER_TYPE_UNKNOWN and no software module.
+    unsafe {
+        D3D11CreateDevice(
+            adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }?;
+    device.zip(context).ok_or_else(Error::empty)
+}
+
+/// Bytes from the first pixel to the end of the last one, or `None` when the
+/// geometry is empty, inconsistent or overflows.
+fn mapped_len(width: u32, height: u32, row_pitch: u32) -> Option<usize> {
+    let row = usize::try_from(width).ok()?.checked_mul(BYTES_PER_PIXEL)?;
+    let pitch = usize::try_from(row_pitch).ok()?;
+    let full_rows = usize::try_from(height).ok()?.checked_sub(1)?;
+    if row == 0 || pitch < row {
+        return None;
+    }
+    pitch.checked_mul(full_rows)?.checked_add(row)
+}
+
+/// Copies the rows of a buffer whose geometry [`mapped_len`] accepted.
+fn without_padding(rows: &[u8], width: u32, row_pitch: u32) -> Vec<u8> {
+    let row_length = width as usize * BYTES_PER_PIXEL;
+    let mut pixels = Vec::with_capacity(rows.len());
+    for row in rows.chunks(row_pitch as usize) {
+        pixels.extend_from_slice(&row[..row_length]);
+    }
+    pixels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_len_excludes_padding_after_the_last_row() {
+        assert_eq!(mapped_len(2, 3, 16), Some(40));
+    }
+
+    #[test]
+    fn mapped_len_rejects_invalid_geometry() {
+        assert_eq!(mapped_len(0, 3, 16), None);
+        assert_eq!(mapped_len(2, 0, 16), None);
+        assert_eq!(mapped_len(5, 3, 16), None);
+    }
+
+    #[test]
+    fn row_padding_is_removed() {
+        // Two rows of one pixel, with four bytes of padding after the first.
+        let rows = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8];
+        assert_eq!(without_padding(&rows, 1, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    /// Needs an unlocked desktop, which a build machine may not have. Pixels are not printed.
+    #[test]
+    #[ignore = "needs an unlocked interactive desktop"]
+    fn first_frame_shows_the_whole_display() {
+        let (width, height) = display_size().unwrap();
+        let frame = start().blocking_recv().unwrap();
+        assert_eq!((frame.width, frame.height), (width, height));
+        assert_eq!(frame.pixels.len(), width as usize * height as usize * 4);
+        assert!(
+            frame
+                .pixels
+                .chunks(4)
+                .any(|pixel| pixel != &frame.pixels[..4]),
+            "blank image"
+        );
+    }
+}

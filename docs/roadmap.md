@@ -77,11 +77,25 @@ Both findings below can be triggered without credentials, and each has a regress
 
 Not covered: a completed CredSSP exchange, the Windows CredSSP backend, TLS records, timing, several connections at once, input and channel handlers beyond the defaults.
 
-## Next
+## In progress
 
 ### M5. View-only shadow server
 
-Combine the previous milestones: explicit local consent, visible status, revocation, one viewer, no input.
+The question: can the previous results form a server that shows the desktop only while the local user agrees? `winrdpd serve` implements it. [ADR 0001](adr/0001-view-only-shadow-server.md) explains the design.
+
+Automated tests, over loopback with a fake screen, show that:
+
+- nothing is captured before the user agrees, and a refused client is disconnected
+- no answer within 30 seconds counts as a refusal
+- stopping, locking and losing the desktop disconnect the viewer with a reason, and an image already waiting is not sent
+- a wrong password never reaches the user
+- a question disappears when its viewer leaves
+
+A separate local test captured the real desktop at its full size.
+
+Still to check by hand: the real desktop in mstsc and FreeRDP, access from another computer, a lock during viewing, and whether mstsc reconnects by itself after a refusal.
+
+The negotiation limit stays at 10 seconds. A client may need a second attempt if its user types the password slowly.
 
 ## Research
 
