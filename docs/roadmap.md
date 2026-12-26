@@ -27,15 +27,23 @@ A separate manual run closed 200 connections in mid-handshake. The process held 
 
 Not covered: mstsc, FreeRDP, Windows accounts, handle counts across full sessions, long sessions. The client and server share protocol crates, so a shared misreading of the specification would go unnoticed.
 
+### M3. Can Windows accounts be authenticated and authorized safely?
+
+**Yes, for local accounts with a password.** With `--windows-account`, the synthetic server uses the Windows CredSSP backend and admits a single SID. TermService stayed stopped. Tests with two temporary unprivileged accounts showed that:
+
+- the allowed account reaches the display
+- a valid but unauthorized account, and a wrong password, are refused
+- the upstream backend alone believes a [forged name](threat-model.md#forged-delegated-identity), and the policy refuses it
+
+These tests are ignored by default because they need the accounts. The module `windows_accounts` in `examples/synthetic_server/e2e.rs` explains how to run them.
+
+Not covered: domain accounts, Microsoft accounts, Kerberos, smart cards, lockout, attempt limits, mstsc.
+
 ## Next
 
 ### M2b. Do independent clients work?
 
 Connect with mstsc and FreeRDP to the synthetic server. Record versions and negotiated features. **Needs a person at the console** for the credential and certificate prompts.
-
-### M3. Can Windows accounts be authenticated and authorized safely?
-
-Use `CredsspBackend::Windows`, validate the delegated password with Windows, and authorize by token SID. Prove that a forged delegated name is refused. See the [threat model](threat-model.md#forged-delegated-identity). The maintainer approved disposable local accounts on the test machine.
 
 ### M4. Does capture stop when it must?
 
@@ -43,7 +51,7 @@ Extend the probe to lock, unlock, display change and access loss. Check that ses
 
 ### M5. View-only shadow server
 
-Combine M1 to M4: explicit local consent, visible status, revocation, one viewer, no input. Starts only after M3 and M4 succeed. Add fuzzing of the connection sequence first, because the upstream fuzz targets do not reference the acceptor, server or CredSSP code.
+Combine the previous milestones: explicit local consent, visible status, revocation, one viewer, no input. Starts only after M4 succeeds. Add fuzzing of the connection sequence first, because the upstream fuzz targets do not reference the acceptor, server or CredSSP code.
 
 ## Research
 

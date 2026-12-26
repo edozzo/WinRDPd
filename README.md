@@ -23,6 +23,9 @@ cargo run --locked --example dxgi_probe
 
 # Serves a synthetic pattern on 127.0.0.1:3390 and prints a disposable login.
 cargo run --locked --example synthetic_server
+
+# The same, but admits only the Windows account that runs it.
+cargo run --locked --example synthetic_server -- --windows-account
 ```
 
 See the [technical assessment](docs/README.md), [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md).

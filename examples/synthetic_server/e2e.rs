@@ -25,7 +25,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 use crate::display::{BIT_WIDTH, COUNTER_BITS, COUNTER_TOP, HEIGHT, WIDTH};
-use crate::server::{self, NEGOTIATION_TIMEOUT, USERNAME};
+use crate::server::{self, Authentication, NEGOTIATION_TIMEOUT, USERNAME};
+use crate::windows_auth::{Sid, SingleAccountPolicy};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECTS: usize = 10;
@@ -40,7 +41,17 @@ struct Lab {
 /// Runs `scenario` against a new server, and fails if either side stalls.
 async fn with_server(negotiation_timeout: Duration, scenario: impl AsyncFnOnce(Lab)) {
     let password = server::disposable_password().unwrap();
-    let mut server = server::build(0, &password, negotiation_timeout).unwrap();
+    let authentication = Authentication::Disposable(password.clone());
+    run_scenario(authentication, password, negotiation_timeout, scenario).await;
+}
+
+async fn run_scenario(
+    authentication: Authentication,
+    password: String,
+    negotiation_timeout: Duration,
+    scenario: impl AsyncFnOnce(Lab),
+) {
+    let mut server = server::build(0, authentication, negotiation_timeout).unwrap();
     let handle = server.rdp.handle().clone();
     let client = async {
         let address = handle.local_addr().await.unwrap().unwrap();
@@ -71,9 +82,15 @@ struct Client {
 
 impl Client {
     async fn connect(lab: &Lab, password: &str) -> ConnectorResult<Self> {
+        Self::connect_as(lab, USERNAME, password).await
+    }
+
+    async fn connect_as(lab: &Lab, username: &str, password: &str) -> ConnectorResult<Self> {
         let tcp = TcpStream::connect(lab.address).await.unwrap();
-        let mut connector =
-            ClientConnector::new(client_config(password, true), tcp.local_addr().unwrap());
+        let mut connector = ClientConnector::new(
+            client_config(username, password, true),
+            tcp.local_addr().unwrap(),
+        );
         let mut framed = TokioFramed::new(tcp);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -166,10 +183,10 @@ fn active_stage(result: ConnectionResult) -> ActiveStage {
 }
 
 #[expect(deprecated, reason = "a Config literal must name every field")]
-fn client_config(password: &str, enable_credssp: bool) -> Config {
+fn client_config(username: &str, password: &str, enable_credssp: bool) -> Config {
     Config {
         credentials: Credentials::UsernamePassword {
-            username: USERNAME.to_owned(),
+            username: username.to_owned(),
             password: password.to_owned(),
         },
         domain: None,
@@ -252,7 +269,7 @@ async fn wrong_password_never_reaches_the_display() {
 async fn client_without_nla_is_refused() {
     with_server(NEGOTIATION_TIMEOUT, async |lab| {
         let tcp = TcpStream::connect(lab.address).await.unwrap();
-        let config = client_config(&lab.password, false);
+        let config = client_config(USERNAME, &lab.password, false);
         let mut connector = ClientConnector::new(config, tcp.local_addr().unwrap());
         let mut framed = TokioFramed::new(tcp);
         let result = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await;
@@ -327,4 +344,256 @@ async fn server_survives_repeated_abrupt_disconnects() {
         assert_eq!(lab.streams_opened.load(Ordering::Relaxed), RECONNECTS);
     })
     .await;
+}
+
+/// Tests with real Windows accounts.
+///
+/// They need two unprivileged local accounts, passed through `WINRDPD_LAB_USER_A`,
+/// `WINRDPD_LAB_PASSWORD_A`, `WINRDPD_LAB_USER_B` and `WINRDPD_LAB_PASSWORD_B`.
+/// Run them with `cargo test --example synthetic_server -- --ignored`.
+mod windows_accounts {
+    use std::sync::Mutex;
+
+    use ironrdp_connector::sspi::credssp::{CredSspMode, TsRequest, write_ts_credentials};
+    use ironrdp_connector::sspi::ntlm::NtlmConfig;
+    use ironrdp_connector::sspi::{
+        AuthIdentity, BufferType, ClientRequestFlags, CredentialUse, CredentialsBuffers,
+        DataRepresentation, EncryptionFlags, Ntlm, SecurityBuffer, SecurityBufferRef, Sspi as _,
+        SspiImpl as _, Username,
+    };
+    use ironrdp_server::{
+        CredentialDecision, CredentialValidationError, CredentialValidator,
+        Credentials as ServerCredentials,
+    };
+    use sha2::{Digest as _, Sha256};
+
+    use super::*;
+
+    const EARLY_AUTH_SUCCESS: u32 = 0;
+    const EARLY_AUTH_DENIED: u32 = 5;
+
+    struct Account {
+        username: String,
+        password: String,
+    }
+
+    impl Account {
+        fn from_env(suffix: char) -> Self {
+            let read = |name: &str| {
+                let name = format!("WINRDPD_LAB_{name}_{suffix}");
+                std::env::var(&name).unwrap_or_else(|_| panic!("{name} is not set"))
+            };
+            Self {
+                username: read("USER"),
+                password: read("PASSWORD"),
+            }
+        }
+
+        fn sid(&self) -> Sid {
+            Sid::of_verified_account(&ServerCredentials {
+                username: self.username.clone(),
+                password: self.password.clone(),
+                domain: None,
+            })
+            .unwrap()
+        }
+    }
+
+    async fn with_policy(validator: Arc<dyn CredentialValidator>, scenario: impl AsyncFnOnce(Lab)) {
+        let authentication = Authentication::Windows(validator);
+        run_scenario(authentication, String::new(), NEGOTIATION_TIMEOUT, scenario).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "needs two local Windows accounts"]
+    async fn only_the_allowed_account_reaches_the_display() {
+        let (allowed, other) = (Account::from_env('A'), Account::from_env('B'));
+        let policy = SingleAccountPolicy {
+            allowed: allowed.sid(),
+        };
+        with_policy(Arc::new(policy), async |lab| {
+            for (username, password) in [
+                (&other.username, &other.password),
+                (&allowed.username, &other.password),
+            ] {
+                assert!(Client::connect_as(&lab, username, password).await.is_err());
+            }
+            assert_eq!(lab.streams_opened.load(Ordering::Relaxed), 0);
+
+            let mut client = Client::connect_as(&lab, &allowed.username, &allowed.password)
+                .await
+                .unwrap();
+            client.next_counter(0).await;
+        })
+        .await;
+    }
+
+    /// Accepts everyone and records the name that the server believes.
+    #[derive(Default)]
+    struct TrustingPolicy(Mutex<Option<String>>);
+
+    #[async_trait::async_trait]
+    impl CredentialValidator for TrustingPolicy {
+        async fn validate(
+            &self,
+            credentials: &ServerCredentials,
+        ) -> Result<CredentialDecision, CredentialValidationError> {
+            *self.0.lock().unwrap() = Some(credentials.username.clone());
+            Ok(CredentialDecision::Accept)
+        }
+    }
+
+    /// Documents the upstream behavior that makes `SingleAccountPolicy` verify passwords.
+    /// If this fails after an upgrade, upstream may have started to bind the identity.
+    #[tokio::test]
+    #[ignore = "needs two local Windows accounts"]
+    async fn upstream_reports_the_claimed_name_instead_of_the_authenticated_one() {
+        let (attacker, victim) = (Account::from_env('B'), Account::from_env('A'));
+        let policy = Arc::new(TrustingPolicy::default());
+        with_policy(policy.clone(), async |lab| {
+            let verdict = log_in_with_forged_name(&lab, &attacker, &victim.username).await;
+            assert_eq!(verdict, EARLY_AUTH_SUCCESS);
+        })
+        .await;
+        assert_eq!(*policy.0.lock().unwrap(), Some(victim.username));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs two local Windows accounts"]
+    async fn forged_name_is_refused() {
+        let (attacker, victim) = (Account::from_env('B'), Account::from_env('A'));
+        let policy = SingleAccountPolicy {
+            allowed: victim.sid(),
+        };
+        with_policy(Arc::new(policy), async |lab| {
+            let verdict = log_in_with_forged_name(&lab, &attacker, &victim.username).await;
+            assert_eq!(verdict, EARLY_AUTH_DENIED);
+            assert_eq!(lab.streams_opened.load(Ordering::Relaxed), 0);
+        })
+        .await;
+    }
+
+    /// Authenticates as `attacker`, delegates `claimed` with a wrong password, and returns
+    /// the server's Early User Authorization Result ([MS-RDPBCGR] 5.4.2.2).
+    async fn log_in_with_forged_name(lab: &Lab, attacker: &Account, claimed: &str) -> u32 {
+        let tcp = TcpStream::connect(lab.address).await.unwrap();
+        let config = client_config(&attacker.username, &attacker.password, true);
+        let mut connector = ClientConnector::new(config, tcp.local_addr().unwrap());
+        let mut framed = TokioFramed::new(tcp);
+        ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+            .await
+            .unwrap();
+        let (mut tls, _) = ironrdp_tls::upgrade_with_certificate_validation(
+            framed.into_inner_no_leftover(),
+            "localhost",
+            ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+        )
+        .await
+        .unwrap();
+
+        let identity = |username: &str, password: &str| AuthIdentity {
+            username: Username::new(username, None).unwrap(),
+            password: password.to_owned().into(),
+        };
+        let mut ntlm = Ntlm::with_config(NtlmConfig::new("winrdpd-test".to_owned()));
+        let mut handle = ntlm
+            .acquire_credentials_handle()
+            .with_credential_use(CredentialUse::Outbound)
+            .with_auth_data(&identity(&attacker.username, &attacker.password))
+            .execute(&mut ntlm)
+            .unwrap()
+            .credentials_handle;
+
+        let mut request = TsRequest {
+            nego_tokens: Some(ntlm_step(&mut ntlm, &mut handle, Vec::new())),
+            ..TsRequest::default()
+        };
+        send(&mut tls, &request).await;
+        let challenge = receive(&mut tls).await.nego_tokens.unwrap();
+
+        let nonce = [7; 32];
+        let binding = Sha256::new()
+            .chain_update(b"CredSSP Client-To-Server Binding Hash\0")
+            .chain_update(nonce)
+            .chain_update(&lab.public_key)
+            .finalize();
+        request.nego_tokens = Some(ntlm_step(&mut ntlm, &mut handle, challenge));
+        request.pub_key_auth = Some(seal(&mut ntlm, &binding));
+        request.client_nonce = Some(nonce);
+        send(&mut tls, &request).await;
+        assert!(receive(&mut tls).await.pub_key_auth.is_some());
+
+        let forged = CredentialsBuffers::AuthIdentity(identity(claimed, "wrong password").into());
+        let forged = write_ts_credentials(&forged, CredSspMode::WithCredentials).unwrap();
+        let request = TsRequest {
+            auth_info: Some(seal(&mut ntlm, &forged)),
+            ..TsRequest::default()
+        };
+        send(&mut tls, &request).await;
+        tls.read_u32_le().await.unwrap()
+    }
+
+    type NtlmCredentials = <Ntlm as ironrdp_connector::sspi::SspiImpl>::CredentialsHandle;
+
+    fn ntlm_step(ntlm: &mut Ntlm, handle: &mut NtlmCredentials, input: Vec<u8>) -> Vec<u8> {
+        let mut input = [SecurityBuffer::new(input, BufferType::Token)];
+        let mut output = vec![SecurityBuffer::new(Vec::new(), BufferType::Token)];
+        let mut builder = ntlm
+            .initialize_security_context()
+            .with_credentials_handle(handle)
+            .with_context_requirements(
+                ClientRequestFlags::USE_SESSION_KEY
+                    | ClientRequestFlags::INTEGRITY
+                    | ClientRequestFlags::CONFIDENTIALITY,
+            )
+            .with_target_data_representation(DataRepresentation::Native)
+            .with_input(&mut input)
+            .with_output(&mut output);
+        ntlm.initialize_security_context_impl(&mut builder)
+            .unwrap()
+            .resolve_to_result()
+            .unwrap();
+        output.remove(0).buffer
+    }
+
+    fn seal(ntlm: &mut Ntlm, plaintext: &[u8]) -> Vec<u8> {
+        let mut signature = [0; 16];
+        let mut data = plaintext.to_vec();
+        let mut buffers = [
+            SecurityBufferRef::token_buf(&mut signature),
+            SecurityBufferRef::data_buf(&mut data),
+        ];
+        ntlm.encrypt_message(EncryptionFlags::empty(), &mut buffers)
+            .unwrap();
+        [&signature[..], &data].concat()
+    }
+
+    async fn send(tls: &mut ironrdp_tls::TlsStream<TcpStream>, request: &TsRequest) {
+        let mut bytes = Vec::new();
+        request.encode_ts_request(&mut bytes).unwrap();
+        tls.write_all(&bytes).await.unwrap();
+        tls.flush().await.unwrap();
+    }
+
+    async fn receive(tls: &mut ironrdp_tls::TlsStream<TcpStream>) -> TsRequest {
+        let mut bytes = Vec::new();
+        loop {
+            bytes.push(tls.read_u8().await.unwrap());
+            if let Ok(length) = TsRequest::read_length(bytes.as_slice()) {
+                bytes.resize(length, 0);
+                break;
+            }
+        }
+        // `read_length` succeeds on the DER header, whose size is what has been read so far.
+        let header = der_header_length(&bytes);
+        tls.read_exact(&mut bytes[header..]).await.unwrap();
+        TsRequest::from_buffer(&bytes).unwrap()
+    }
+
+    fn der_header_length(bytes: &[u8]) -> usize {
+        match bytes[1] {
+            short if short < 0x80 => 2,
+            long => 2 + usize::from(long & 0x7f),
+        }
+    }
 }

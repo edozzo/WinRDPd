@@ -29,6 +29,7 @@ ironrdp-session = "0.15"
 ironrdp-tls = { version = "0.3.2", features = ["rustls-aws-lc-rs"] }
 ironrdp-tokio = { version = "0.14", features = ["reqwest"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+sha2 = "0.11"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
@@ -40,6 +41,8 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Threading",
 ] }
 
 [[example]]

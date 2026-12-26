@@ -1,4 +1,4 @@
-//! Loopback RDP server that requires NLA and accepts one disposable credential.
+//! Loopback RDP server that requires NLA.
 
 use std::error::Error;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp_server::{
-    ConnectionHandler, ConnectionPolicy, Credentials, PostConnectionAction, RdpServer, ServerError,
+    ConnectionHandler, ConnectionPolicy, CredentialValidator, Credentials, CredsspBackend,
+    PostConnectionAction, RdpServer, ServerError,
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use tokio_rustls::TlsAcceptor;
@@ -29,12 +30,19 @@ pub struct SyntheticServer {
     pub streams_opened: Arc<AtomicUsize>,
 }
 
+pub enum Authentication {
+    /// Accepts [`USERNAME`] with this password. Involves no Windows account.
+    Disposable(String),
+    /// Lets Windows authenticate the client, then asks the validator to authorize it.
+    Windows(Arc<dyn CredentialValidator>),
+}
+
 /// Builds a server with a new in-memory TLS identity.
 ///
 /// The address is always loopback: this experiment must not be reachable from a network.
 pub fn build(
     port: u16,
-    password: &str,
+    authentication: Authentication,
     negotiation_timeout: Duration,
 ) -> Result<SyntheticServer, Box<dyn Error>> {
     let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["localhost".to_owned()])?;
@@ -65,11 +73,17 @@ pub fn build(
         .with_negotiation_timeout(negotiation_timeout)
         .with_connection_handler(Some(Box::new(OutcomeReport)))
         .build();
-    rdp.set_credentials(Some(Credentials {
-        username: USERNAME.to_owned(),
-        password: password.to_owned(),
-        domain: None,
-    }));
+    match authentication {
+        Authentication::Disposable(password) => rdp.set_credentials(Some(Credentials {
+            username: USERNAME.to_owned(),
+            password,
+            domain: None,
+        })),
+        Authentication::Windows(validator) => {
+            rdp.set_credssp_backend(CredsspBackend::Windows);
+            rdp.set_credential_validator(Some(validator));
+        }
+    }
 
     Ok(SyntheticServer {
         rdp,

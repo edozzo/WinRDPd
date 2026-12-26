@@ -3567,6 +3567,7 @@ dependencies = [
  "ironrdp-tls",
  "ironrdp-tokio",
  "rcgen",
+ "sha2 0.11.3",
  "tokio",
  "tokio-rustls",
  "windows",

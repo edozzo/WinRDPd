@@ -27,8 +27,8 @@ An administrator, or malware already running as the user, is out of scope: both 
 | --- | --- | --- |
 | Unauthenticated access or downgrade | Require NLA. Refuse TLS-only and standard RDP security. | Tested in the synthetic server |
 | Exposure to a network by accident | Bind to loopback unless the operator chooses otherwise. | Loopback is fixed in the synthetic server |
-| Valid but unauthorized account | Authorize by SID, deny by default. | Not implemented |
-| Forged delegated identity | See below. | Not implemented |
+| Valid but unauthorized account | Authorize by SID, deny by default. | Tested in the synthetic server |
+| Forged delegated identity | See below. | Tested in the synthetic server |
 | Session takeover | Use `ConnectionPolicy::Reject`. The upstream default with NLA is `Preempt`. | Tested in the synthetic server |
 | Password guessing | Limit attempts per peer and record failures without credentials. | Not implemented |
 | Stalled handshake | 10 s negotiation limit. Upstream limits finalization to 30 s. | Negotiation tested |
@@ -39,9 +39,9 @@ An administrator, or malware already running as the user, is out of scope: both 
 
 ### Forged delegated identity
 
-With `CredsspBackend::Windows`, `ironrdp-acceptor` 0.14.0 returns the user name found in the delegated credentials. It neither queries the authenticated security context nor compares the two. From reading that code, a client could authenticate as one valid account and claim another name. This has not been demonstrated with a client.
+With `CredsspBackend::Windows`, `ironrdp-acceptor` 0.14.0 returns the user name found in the delegated credentials. It neither queries the authenticated security context nor compares the two. A client can therefore authenticate as one valid account and claim another name. `upstream_reports_the_claimed_name_instead_of_the_authenticated_one` demonstrates it with two local accounts and a wrong password for the claimed one.
 
-An allowlist must therefore never trust the delegated name. The server must validate the delegated password with Windows, for example with `LogonUserW`, and compare the SID of the resulting token. Failed validations count towards the account lockout policy.
+An allowlist must never trust the delegated name. `SingleAccountPolicy` validates the delegated password with `LogonUserW` and compares the SID of the resulting token. It refuses the forged login. Failed validations count towards the account lockout policy, so an attacker with one valid account can lock out another.
 
 ## Open questions
 
