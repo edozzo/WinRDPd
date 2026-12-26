@@ -5,7 +5,7 @@
     reason = "Direct3D and DXGI are only reachable through FFI"
 )]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::thread;
 use std::time::Duration;
 
@@ -22,16 +22,20 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{
     BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-    DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
-    GetDC, GetDIBits, HBITMAP, HDC, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, ReleaseDC, SRCCOPY,
+    SelectObject,
 };
 use windows::core::{Error, Interface, Result};
 
+use crate::display;
 use crate::log::log;
+use crate::pointer::{Pointer, Shape, Source};
 
 pub const BYTES_PER_PIXEL: usize = 4;
 
@@ -47,23 +51,17 @@ pub struct Frame {
     pub pixels: Vec<u8>,
 }
 
-/// Returns the width and height of the primary display without capturing it.
-pub fn display_size() -> Result<(u32, u32)> {
-    let mut mode = DEVMODEW {
-        dmSize: size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    // SAFETY: the structure is a live local that declares its size. No name means the
-    // primary display.
-    unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) }.ok()?;
-    Ok((mode.dmPelsWidth, mode.dmPelsHeight))
+/// What a viewer gets.
+pub enum Update {
+    Image(Frame),
+    Pointer(Pointer),
 }
 
 /// Copies the primary display once, through GDI.
 ///
 /// Desktop duplication delivers nothing until the screen changes, so a still screen needs this.
 pub fn snapshot() -> Result<Frame> {
-    let (width, height) = display_size()?;
+    let (width, height) = display::size()?;
     // SAFETY: no window means the whole screen. The result is checked below.
     let screen = unsafe { GetDC(None) };
     if screen.is_invalid() {
@@ -153,28 +151,39 @@ fn copy(screen: HDC, memory: HDC, bitmap: HBITMAP, width: u32, height: u32) -> R
 ///
 /// Windows withdraws access on lock, on the secure desktop and on display changes. All of
 /// them close the channel, and the caller must not start again for the same viewer.
-pub fn start() -> mpsc::Receiver<Frame> {
+pub fn start() -> mpsc::Receiver<Update> {
     // With one slot a slow viewer delays the capture instead of filling memory.
-    let (frames, receiver) = mpsc::channel(1);
+    let (updates, receiver) = mpsc::channel(1);
     thread::spawn(move || {
-        if let Err(error) = capture_until_closed(&frames) {
+        if let Err(error) = capture_until_closed(&updates) {
             log(&format!("capture ended: {error}"));
         }
     });
     receiver
 }
 
-fn capture_until_closed(frames: &mpsc::Sender<Frame>) -> Result<()> {
+fn capture_until_closed(updates: &mpsc::Sender<Update>) -> Result<()> {
     let duplicator = Duplicator::primary()?;
     // An error means that the viewer left, which the loop condition detects.
-    let _ = frames.blocking_send(snapshot()?);
-    while !frames.is_closed() {
-        if let Some(frame) = duplicator.next_frame()? {
-            let _ = frames.blocking_send(frame);
+    let _ = updates.blocking_send(Update::Image(snapshot()?));
+    while !updates.is_closed() {
+        let changes = duplicator.next()?;
+        if let Some(pointer) = changes.pointer {
+            let _ = updates.blocking_send(Update::Pointer(pointer));
+        }
+        if let Some(frame) = changes.image {
+            let _ = updates.blocking_send(Update::Image(frame));
             thread::sleep(FRAME_INTERVAL);
         }
     }
     Ok(())
+}
+
+/// What changed since the last look.
+#[derive(Default)]
+pub struct Changes {
+    pub image: Option<Frame>,
+    pub pointer: Option<Pointer>,
 }
 
 pub struct Duplicator {
@@ -183,6 +192,9 @@ pub struct Duplicator {
     duplication: IDXGIOutputDuplication,
     /// Until the first image, which Windows may deliver blank.
     is_new: Cell<bool>,
+    /// Windows reports a shape only once, also when the pointer is hidden in between.
+    shape: RefCell<Option<Shape>>,
+    is_hidden: Cell<bool>,
 }
 
 impl Duplicator {
@@ -207,11 +219,13 @@ impl Duplicator {
             context,
             duplication,
             is_new: Cell::new(true),
+            shape: RefCell::new(None),
+            is_hidden: Cell::new(false),
         })
     }
 
-    /// Waits briefly for a new image. `None` means that nothing but the pointer changed.
-    pub fn next_frame(&self) -> Result<Option<Frame>> {
+    /// Waits briefly for a change.
+    pub fn next(&self) -> Result<Changes> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         // SAFETY: both out pointers refer to locals that outlive the call.
@@ -221,7 +235,7 @@ impl Duplicator {
         };
         match acquired {
             Ok(()) => {}
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(Changes::default()),
             Err(error) => return Err(error),
         }
         let frame = if info.LastPresentTime == 0 {
@@ -232,14 +246,79 @@ impl Duplicator {
                 .and_then(|resource| self.read(&resource))
                 .map(Some)
         };
+        let pointer = self.pointer(&info);
         // SAFETY: a frame was acquired above and has not been released yet.
         let released = unsafe { self.duplication.ReleaseFrame() };
-        let frame = frame?;
+        let (mut image, pointer) = (frame?, pointer?);
         released?;
-        match frame {
-            Some(frame) if self.is_new.replace(false) && is_uniform(&frame) => snapshot().map(Some),
-            frame => Ok(frame),
+        if let Some(frame) = &image
+            && self.is_new.replace(false)
+            && is_uniform(frame)
+        {
+            image = Some(snapshot()?);
         }
+        Ok(Changes { image, pointer })
+    }
+
+    /// Returns the pointer if its shape or visibility changed. Needs an acquired frame.
+    fn pointer(&self, info: &DXGI_OUTDUPL_FRAME_INFO) -> Result<Option<Pointer>> {
+        // Otherwise the frame tells nothing about the pointer.
+        if info.LastMouseUpdateTime == 0 {
+            return Ok(None);
+        }
+        let has_new_shape = info.PointerShapeBufferSize != 0;
+        if has_new_shape {
+            self.shape
+                .replace(self.read_shape(info.PointerShapeBufferSize)?);
+        }
+        let is_hidden = !info.PointerPosition.Visible.as_bool();
+        let was_hidden = self.is_hidden.replace(is_hidden);
+        Ok(if is_hidden {
+            (!was_hidden).then_some(Pointer::Hidden)
+        } else if has_new_shape || was_hidden {
+            self.shape.borrow().clone().map(Pointer::Shape)
+        } else {
+            None
+        })
+    }
+
+    /// Returns `None` for a shape that clients could not show.
+    fn read_shape(&self, size: u32) -> Result<Option<Shape>> {
+        let mut bytes = vec![0_u8; size as usize];
+        let mut required = 0;
+        let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        // SAFETY: the buffer is writable for `size` bytes and the out pointers are live locals.
+        unsafe {
+            self.duplication.GetFramePointerShape(
+                size,
+                bytes.as_mut_ptr().cast(),
+                &mut required,
+                &mut info,
+            )
+        }?;
+        let side = |length: u32| u16::try_from(length).ok();
+        let hot = |place: i32| u16::try_from(place).ok();
+        let source = || {
+            Some(Source {
+                width: side(info.Width)?,
+                height: side(info.Height)?,
+                hot: (hot(info.HotSpot.x)?, hot(info.HotSpot.y)?),
+                pitch: info.Pitch as usize,
+                bytes: &bytes,
+            })
+        };
+        let kind = info.Type as i32;
+        Ok(source().and_then(|source| {
+            if kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 {
+                Shape::from_alpha(&source)
+            } else if kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 {
+                Shape::from_masked_color(&source)
+            } else if kind == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 {
+                Shape::from_monochrome(&source)
+            } else {
+                None
+            }
+        }))
     }
 
     fn read(&self, resource: &IDXGIResource) -> Result<Frame> {
@@ -369,8 +448,11 @@ mod tests {
     #[test]
     #[ignore = "needs an unlocked interactive desktop"]
     fn first_frame_shows_the_whole_display() {
-        let (width, height) = display_size().unwrap();
-        let frame = start().blocking_recv().unwrap();
+        let (width, height) = display::size().unwrap();
+        let mut updates = start();
+        let Some(Update::Image(frame)) = updates.blocking_recv() else {
+            panic!("no image")
+        };
         assert_eq!((frame.width, frame.height), (width, height));
         assert_eq!(frame.pixels.len(), width as usize * height as usize * 4);
         assert!(
@@ -380,5 +462,10 @@ mod tests {
                 .any(|pixel| pixel != &frame.pixels[..4]),
             "blank image"
         );
+        // Windows describes the pointer to every new capture.
+        let has_shape = std::iter::from_fn(|| updates.blocking_recv())
+            .take(20)
+            .any(|update| matches!(update, Update::Pointer(_)));
+        assert!(has_shape, "no pointer");
     }
 }

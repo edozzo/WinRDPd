@@ -8,12 +8,14 @@ mod account;
 mod attempts;
 mod capture;
 mod console;
+mod display;
 #[cfg_attr(not(test), expect(dead_code, reason = "the login library reads"))]
 mod handover;
 mod input;
 mod ipc;
 mod log;
 mod network;
+mod pointer;
 mod server;
 mod service;
 mod viewing;

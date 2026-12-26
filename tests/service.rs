@@ -1,8 +1,6 @@
 //! The installed service, seen by a client. Run as administrator after `winrdpd install`, one test at
 //! a time, with an account in `WINRDPD_USER` and `WINRDPD_PASSWORD` that has logged in before.
 
-#![allow(unsafe_code, reason = "display modes are only reachable through FFI")]
-
 #[path = "support/client.rs"]
 mod client;
 
@@ -17,9 +15,6 @@ use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_tokio::FramedWrite as _;
 use rcgen::KeyPair;
 use tokio::time::timeout;
-use windows::Win32::Graphics::Gdi::{
-    CDS_TYPE, ChangeDisplaySettingsW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_PELSHEIGHT, DM_PELSWIDTH,
-};
 
 const PRIVATE: &str = r"C:\Program Files\WinRDPd\private";
 /// Enough for Windows to show the desktop, but not to create a new user profile.
@@ -161,51 +156,20 @@ async fn client_must_leave_when_another_user_takes_the_console() {
     assert!(end.contains("administrative tool"), "{end}");
 }
 
-/// Changes the resolution until dropped. Windows does not store it.
-struct Resolution;
-
-impl Resolution {
-    fn set(width: u32, height: u32) -> Self {
-        let mode = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
-            dmPelsWidth: width,
-            dmPelsHeight: height,
-            ..Default::default()
-        };
-        // SAFETY: the mode is initialized and live during the call.
-        let result = unsafe { ChangeDisplaySettingsW(Some(&mode), CDS_TYPE(0)) };
-        assert_eq!(result, DISP_CHANGE_SUCCESSFUL);
-        Self
-    }
-}
-
-impl Drop for Resolution {
-    fn drop(&mut self) {
-        // SAFETY: no mode means the stored one.
-        unsafe { ChangeDisplaySettingsW(None, CDS_TYPE(0)) };
-    }
-}
-
 #[tokio::test]
-#[ignore = "needs the installed service, the current account, and briefly changes the resolution"]
-async fn client_follows_the_resolution() {
-    const PAUSE: Duration = Duration::from_secs(4);
+#[ignore = "needs the installed service and changes the resolution until the client leaves"]
+async fn desktop_follows_the_size_of_the_client_window() {
     let mut client = log_in().await;
-    watch(&mut client, PAUSE / 2).await;
+    watch(&mut client, LOGIN).await;
     let size = |client: &Client| (client.image.width(), client.image.height());
-    let before = size(&client);
-    let other = if before == (800, 600) {
-        (1024, 768)
-    } else {
-        (800, 600)
-    };
-    let resolution = Resolution::set(other.0.into(), other.1.into());
-    let (image, _) = watch(&mut client, PAUSE).await;
-    let during = size(&client);
-    drop(resolution);
-    watch(&mut client, PAUSE).await;
-    assert_eq!((during, size(&client)), (other, before));
+    // The size that the client connected with.
+    assert_eq!(size(&client), (800, 600));
+    assert!(client.pointer.is_some(), "no pointer");
+    assert!(client.ask_for_size(1300, 850).await);
+    let (image, _) = watch(&mut client, Duration::from_secs(4)).await;
+    let (width, height) = size(&client);
+    println!("1300 × 850 became {width} × {height}");
+    assert!(width > 800 && width <= 1300 && height <= 850);
     assert!(
         image.chunks(4).any(|pixel| pixel != &image[..4]),
         "blank image"

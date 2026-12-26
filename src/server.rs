@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
 use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_server::{
-    BitmapUpdate, ConnectionHandler, ConnectionPolicy, CredentialDecision, CredentialOrigin,
-    CredentialValidationError, CredentialValidator, Credentials, CredsspBackend,
-    DEFAULT_REDRAW_INTERVAL, DesktopSize, DisplayContext, DisplayUpdate, ErrorInfoDisconnectHandle,
-    NStatusCode, PixelFormat, PostConnectionAction, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, ServerError, ServerResult,
+    BitmapUpdate, ColorPointer, ConnectionHandler, ConnectionInfo, ConnectionPolicy,
+    CredentialDecision, CredentialOrigin, CredentialValidationError, CredentialValidator,
+    Credentials, CredsspBackend, DEFAULT_REDRAW_INTERVAL, DesktopSize, DisplayContext,
+    DisplayUpdate, ErrorInfoDisconnectHandle, NStatusCode, PixelFormat, PostConnectionAction,
+    RGBAPointer, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, ServerError, ServerResult,
 };
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use tokio::sync::{mpsc, watch};
@@ -24,9 +25,11 @@ use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use crate::attempts::Attempts;
-use crate::capture::{self, BYTES_PER_PIXEL, Frame};
+use crate::capture::{self, BYTES_PER_PIXEL, Frame, Update};
+use crate::display;
 use crate::input::{self, Control, Session};
 use crate::log::log;
+use crate::pointer::{Pixels, Pointer};
 use crate::viewing::{Permission, Request};
 
 pub const USERNAME: &str = "winrdpd";
@@ -72,8 +75,10 @@ pub fn run(
     requests: std::sync::mpsc::Sender<Request>,
 ) -> Result<(), String> {
     let screen = Screen {
-        size: || capture::display_size().map_err(|error| error.to_string()),
+        size: || display::size().map_err(|error| error.to_string()),
         capture: capture::start,
+        // Somebody else sits at this screen.
+        resize: None,
     };
     let identity = Identity::new().map_err(|error| error.to_string())?;
     run_with(
@@ -97,7 +102,7 @@ pub fn run_with<S, C>(
 ) -> Result<(), String>
 where
     S: Fn() -> Result<(u32, u32), String> + Send + 'static,
-    C: Fn() -> mpsc::Receiver<Frame> + Clone + Send + Sync + 'static,
+    C: Fn() -> mpsc::Receiver<Update> + Clone + Send + Sync + 'static,
 {
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -164,12 +169,15 @@ impl CredentialValidator for Validator {
 }
 
 /// Where the images come from.
-#[derive(Clone, Copy)]
 pub struct Screen<S, C> {
     pub size: S,
     /// Starts a capture that ends when the receiver is dropped. A closed channel ends the session.
     pub capture: C,
+    /// Asks for the best resolution for a client of this size. A later image shows the result.
+    pub resize: Option<Resize>,
 }
+
+pub type Resize = Arc<dyn Fn(u32, u32) + Send + Sync>;
 
 struct Server {
     rdp: RdpServer,
@@ -188,7 +196,7 @@ fn build<S, C>(
 ) -> Result<Server, Box<dyn Error>>
 where
     S: Fn() -> Result<(u32, u32), String> + Send + 'static,
-    C: Fn() -> mpsc::Receiver<Frame> + Clone + Send + Sync + 'static,
+    C: Fn() -> mpsc::Receiver<Update> + Clone + Send + Sync + 'static,
 {
     let key = PrivatePkcs8KeyDer::from(identity.key);
     let public_key = KeyPair::try_from(&key)?.public_key_raw().to_vec();
@@ -206,6 +214,7 @@ where
     let disconnect = Arc::new(OnceLock::new());
     let resized = Resized::default();
     let admitted = Arc::new(AtomicBool::new(false));
+    let resize = screen.resize.clone();
     let mut rdp = RdpServer::builder()
         .with_addr(address)
         .with_hybrid(TlsAcceptor::from(Arc::new(tls)), public_key.clone())
@@ -234,6 +243,7 @@ where
                 Login::Password(_) => None,
                 Login::Windows(accounts) => Some(Arc::clone(accounts)),
             },
+            resize,
         })))
         .build();
     disconnect.get_or_init(|| rdp.error_info_disconnect_handle());
@@ -263,6 +273,7 @@ struct Connections {
     /// Set by the [`Validator`], or here if the password alone decides.
     admitted: Arc<AtomicBool>,
     accounts: Option<Arc<dyn Accounts>>,
+    resize: Option<Resize>,
 }
 
 impl ConnectionHandler for Connections {
@@ -290,6 +301,14 @@ impl ConnectionHandler for Connections {
         log(&format!(
             "login: peer={peer:?} success={success} reason={reason:?}"
         ));
+    }
+
+    /// Runs after the login, before the first image.
+    fn on_connection_info(&mut self, info: &ConnectionInfo) {
+        if let Some(resize) = &self.resize {
+            let size = info.client_desktop_size;
+            resize(size.width.into(), size.height.into());
+        }
     }
 
     fn on_disconnected(
@@ -338,7 +357,7 @@ struct Display<S, C> {
 impl<S, C> RdpServerDisplay for Display<S, C>
 where
     S: Fn() -> Result<(u32, u32), String> + Send,
-    C: Fn() -> mpsc::Receiver<Frame> + Clone + Send + Sync + 'static,
+    C: Fn() -> mpsc::Receiver<Update> + Clone + Send + Sync + 'static,
 {
     async fn size(&mut self) -> DesktopSize {
         // On failure the old size stays, and the next image corrects it.
@@ -393,8 +412,20 @@ where
         }))
     }
 
+    fn request_layout(&mut self, layout: DisplayControlMonitorLayout) {
+        if let Some(resize) = &self.screen.resize
+            && let Some(monitor) = layout
+                .monitors()
+                .iter()
+                .find(|monitor| monitor.is_primary())
+        {
+            let (width, height) = monitor.dimensions();
+            resize(width, height);
+        }
+    }
+
     async fn offers_display_control(&mut self) -> bool {
-        false
+        self.screen.resize.is_some()
     }
 }
 
@@ -405,7 +436,7 @@ struct Live {
     permission: Permission,
     size: Size,
     /// Exists only after the window admitted the viewer.
-    frames: Option<mpsc::Receiver<Frame>>,
+    frames: Option<mpsc::Receiver<Update>>,
     /// The first image of a new size.
     waiting: Option<Frame>,
 }
@@ -443,15 +474,15 @@ impl Live {
         checked_size((frame.width, frame.height))
     }
 
-    /// Returns the next image, or `None` when the viewer must leave. Cancel safe.
-    async fn next_image<C>(&mut self, capture: &C) -> Option<Frame>
+    /// Returns the next update, or `None` when the viewer must leave. Cancel safe.
+    async fn next<C>(&mut self, capture: &C) -> Option<Update>
     where
-        C: Fn() -> mpsc::Receiver<Frame>,
+        C: Fn() -> mpsc::Receiver<Update>,
     {
         if self.permission.is_valid()
             && let Some(frame) = self.waiting.take()
         {
-            return Some(frame);
+            return Some(Update::Image(frame));
         }
         let frames = match &mut self.frames {
             Some(frames) => frames,
@@ -463,10 +494,10 @@ impl Live {
             }
         };
         tokio::select! {
-            // First, so that an image already waiting is not sent after the user stopped.
+            // First, so that an update already waiting is not sent after the user stopped.
             biased;
             () = self.permission.ended() => None,
-            frame = frames.recv() => frame,
+            update = frames.recv() => update,
         }
     }
 }
@@ -474,12 +505,16 @@ impl Live {
 #[async_trait::async_trait]
 impl<C> RdpServerDisplayUpdates for Updates<C>
 where
-    C: Fn() -> mpsc::Receiver<Frame> + Send + Sync,
+    C: Fn() -> mpsc::Receiver<Update> + Send + Sync,
 {
     /// The server drops this future whenever something else happens, then calls again.
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         if let Some(live) = &mut self.live {
-            let frame = live.next_image(&self.capture).await;
+            let frame = match live.next(&self.capture).await {
+                Some(Update::Pointer(pointer)) => return Ok(Some(pointer_update(pointer))),
+                Some(Update::Image(frame)) => Some(frame),
+                None => None,
+            };
             let size = live.size;
             let new_size = frame
                 .as_ref()
@@ -515,6 +550,33 @@ where
         }
         // The server is about to handle the disconnect. Returning now would overtake it.
         std::future::pending().await
+    }
+}
+
+/// Always uses the first place of the client's cache, because shapes are small.
+fn pointer_update(pointer: Pointer) -> DisplayUpdate {
+    let Pointer::Shape(shape) = pointer else {
+        return DisplayUpdate::HidePointer;
+    };
+    let (hot_x, hot_y) = shape.hot;
+    match shape.pixels {
+        Pixels::Alpha(data) => DisplayUpdate::RGBAPointer(RGBAPointer {
+            cache_index: 0,
+            width: shape.width,
+            height: shape.height,
+            hot_x,
+            hot_y,
+            data,
+        }),
+        Pixels::Masked { mask, color } => DisplayUpdate::ColorPointer(ColorPointer {
+            cache_index: 0,
+            width: shape.width,
+            height: shape.height,
+            hot_x,
+            hot_y,
+            and_mask: mask,
+            xor_mask: color,
+        }),
     }
 }
 

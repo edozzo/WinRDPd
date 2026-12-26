@@ -4,6 +4,9 @@
 #[path = "../../src/capture.rs"]
 #[allow(dead_code, reason = "only the types are needed")]
 mod capture;
+#[path = "../../src/display.rs"]
+#[allow(dead_code, reason = "only the capture needs it")]
+mod display;
 #[path = "../../src/input.rs"]
 #[allow(dead_code, reason = "only the types are needed")]
 mod input;
@@ -12,6 +15,9 @@ mod ipc;
 #[path = "../../src/log.rs"]
 #[allow(dead_code, reason = "only the capture needs it")]
 mod log;
+#[path = "../../src/pointer.rs"]
+#[allow(dead_code, reason = "only the types are needed")]
+mod pointer;
 #[path = "../../src/viewing.rs"]
 #[allow(dead_code, reason = "only the types are needed")]
 mod viewing;

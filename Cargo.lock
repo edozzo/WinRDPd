@@ -3560,6 +3560,8 @@ dependencies = [
  "bytes",
  "getrandom 0.3.4",
  "ironrdp-connector",
+ "ironrdp-displaycontrol",
+ "ironrdp-dvc",
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-server",

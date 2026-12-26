@@ -2,7 +2,7 @@
 //! that receives input and passes input to it. That includes the login screen and UAC prompts.
 //!
 //! It takes orders from the network process, which may be hostile. All it can be told is to
-//! capture and to send input, which is what a client may do anyway.
+//! capture, to send input and to change the resolution, which is what a client may do anyway.
 
 #![allow(unsafe_code, reason = "desktops are only reachable through FFI")]
 
@@ -19,7 +19,8 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::core::Result;
 
-use crate::capture::{self, Duplicator, FRAME_INTERVAL};
+use crate::capture::{self, Changes, Duplicator, FRAME_INTERVAL};
+use crate::display;
 use crate::input;
 use crate::ipc::{self, FromConsole, ToConsole};
 use crate::log::log;
@@ -53,6 +54,12 @@ fn obey(mut orders: File, switch: &Sender<bool>) {
                     input::send(&actions);
                 }
             }
+            Ok(ToConsole::Fit(width, height)) => {
+                let result = desktop.follow().map_err(|error| error.to_string());
+                if let Err(error) = result.and_then(|_| display::fit(width, height)) {
+                    log(&format!("the resolution stays: {error}"));
+                }
+            }
             Err(_) => return,
         }
     }
@@ -80,26 +87,32 @@ fn show(mut output: File, switches: &Receiver<bool>) -> std::io::Result<()> {
             if changed {
                 duplicator = None;
             }
-            let new_size = capture::display_size()?;
+            let new_size = display::size()?;
             if !capturing {
-                return Ok((new_size, None));
+                return Ok((new_size, Changes::default()));
             }
-            let frame = match &duplicator {
-                Some(duplicator) => duplicator.next_frame()?,
+            let changes = match &duplicator {
+                Some(duplicator) => duplicator.next()?,
                 None => {
                     duplicator = Some(Duplicator::primary()?);
-                    Some(capture::snapshot()?)
+                    Changes {
+                        image: Some(capture::snapshot()?),
+                        pointer: None,
+                    }
                 }
             };
-            Ok((new_size, frame))
+            Ok((new_size, changes))
         });
         match result {
-            Ok((new_size, frame)) => {
+            Ok((new_size, changes)) => {
                 last_error = None;
                 if size.replace(new_size) != Some(new_size) {
                     ipc::send(&mut output, &FromConsole::Size(new_size.0, new_size.1))?;
                 }
-                if let Some(frame) = frame {
+                if let Some(pointer) = changes.pointer {
+                    ipc::send(&mut output, &FromConsole::Pointer(pointer))?;
+                }
+                if let Some(frame) = changes.image {
                     ipc::send(&mut output, &FromConsole::Image(frame))?;
                     thread::sleep(FRAME_INTERVAL);
                 }

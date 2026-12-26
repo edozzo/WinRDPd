@@ -17,7 +17,7 @@ use std::time::Instant;
 use ironrdp_server::Credentials;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
-use crate::capture::Frame;
+use crate::capture::Update;
 use crate::input::{Action, Control, Held};
 use crate::ipc::{self, ACTIONS_PER_MESSAGE, FromConsole, FromNetwork, ToConsole, ToNetwork};
 use crate::log::set_sink;
@@ -79,6 +79,10 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
         capture: {
             let console = console.clone();
             move || console.capture()
+        },
+        resize: {
+            let console = console.clone();
+            Some(Arc::new(move |width, height| console.fit(width, height)))
         },
     };
     let accounts = ServiceAccounts {
@@ -175,9 +179,11 @@ struct Console(Arc<Mutex<State>>);
 #[derive(Default)]
 struct State {
     size: Option<(u32, u32)>,
+    /// The size of the current client, which every new helper must learn.
+    wanted: Option<(u32, u32)>,
     input: Option<File>,
-    /// Where images go while a client watches.
-    viewer: Option<mpsc::Sender<Frame>>,
+    /// Where updates go while a client watches.
+    viewer: Option<mpsc::Sender<Update>>,
     /// Set until the next login, so that a client cannot start late.
     closed: bool,
 }
@@ -190,6 +196,9 @@ impl Console {
     fn attach(&self, mut images: File, input: File) {
         let mut state = self.state();
         state.input = Some(input);
+        if let Some((width, height)) = state.wanted {
+            state.tell(&ToConsole::Fit(width, height));
+        }
         if state
             .viewer
             .as_ref()
@@ -206,18 +215,19 @@ impl Console {
                     FromConsole::Size(width, height) => {
                         console.state().size = Some((width, height))
                     }
-                    FromConsole::Image(frame) => console.show(frame),
+                    FromConsole::Image(frame) => console.show(Update::Image(frame)),
+                    FromConsole::Pointer(pointer) => console.show(Update::Pointer(pointer)),
                 }
             }
         });
     }
 
     /// Waits while the viewer is busy, which slows down the helper instead of filling memory.
-    fn show(&self, frame: Frame) {
+    fn show(&self, update: Update) {
         // Not in the condition below, which would hold the lock while waiting.
         let viewer = self.state().viewer.clone();
         if let Some(viewer) = viewer
-            && viewer.blocking_send(frame).is_ok()
+            && viewer.blocking_send(update).is_ok()
         {
             return;
         }
@@ -229,7 +239,13 @@ impl Console {
         }
     }
 
-    fn capture(&self) -> mpsc::Receiver<Frame> {
+    fn fit(&self, width: u32, height: u32) {
+        let mut state = self.state();
+        state.wanted = Some((width, height));
+        state.tell(&ToConsole::Fit(width, height));
+    }
+
+    fn capture(&self) -> mpsc::Receiver<Update> {
         let (viewer, frames) = mpsc::channel(1);
         let mut state = self.state();
         if state.closed {
@@ -299,6 +315,14 @@ mod tests {
     use std::os::windows::io::OwnedHandle;
 
     use super::*;
+    use crate::capture::Frame;
+
+    fn color(updates: &mut mpsc::Receiver<Update>) -> Vec<u8> {
+        match updates.blocking_recv() {
+            Some(Update::Image(frame)) => frame.pixels,
+            _ => panic!("no image"),
+        }
+    }
 
     fn key(code: u8) -> Held {
         Held::Key {
@@ -358,7 +382,7 @@ mod tests {
             ToConsole::Capture(true)
         );
         ipc::send(&mut output, &image(1)).unwrap();
-        assert_eq!(frames.blocking_recv().unwrap().pixels, [1; 4]);
+        assert_eq!(color(&mut frames), [1; 4]);
 
         drop((input, output));
         let (mut input, mut output) = helper(&console);
@@ -367,7 +391,7 @@ mod tests {
             ToConsole::Capture(true)
         );
         ipc::send(&mut output, &image(2)).unwrap();
-        assert_eq!(frames.blocking_recv().unwrap().pixels, [2; 4]);
+        assert_eq!(color(&mut frames), [2; 4]);
 
         drop(frames);
         ipc::send(&mut output, &image(3)).unwrap();
@@ -375,6 +399,20 @@ mod tests {
             ipc::receive::<ToConsole>(&mut input).unwrap(),
             ToConsole::Capture(false)
         );
+    }
+
+    #[test]
+    fn every_helper_learns_the_size_of_the_client() {
+        let console = Console::default();
+        console.fit(800, 600);
+        for size in [(800, 600), (1024, 768)] {
+            let (mut input, _output) = helper(&console);
+            let expected = ToConsole::Fit(size.0, size.1);
+            assert_eq!(ipc::receive::<ToConsole>(&mut input).unwrap(), expected);
+            console.fit(1024, 768);
+            let expected = ToConsole::Fit(1024, 768);
+            assert_eq!(ipc::receive::<ToConsole>(&mut input).unwrap(), expected);
+        }
     }
 
     #[test]

@@ -9,7 +9,10 @@ use ironrdp_connector::{
     ClientConnector, Config, ConnectionOutcome, ConnectionResult, ConnectorResult, Credentials,
     DesktopSize,
 };
+use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp_pdu::ironrdp_core::WriteBuf;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
@@ -23,6 +26,9 @@ pub struct Client {
     pub framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
     stage: ActiveStage,
     pub image: DecodedImage,
+    /// The last shape of the pointer.
+    #[allow(dead_code, reason = "not every test looks at it")]
+    pub pointer: Option<std::sync::Arc<DecodedPointer>>,
     /// Repeats the part of the connection sequence that a change of size needs.
     activation: (Config, u16, u16),
 }
@@ -37,7 +43,11 @@ impl Client {
     ) -> ConnectorResult<Self> {
         let tcp = TcpStream::connect(address).await.unwrap();
         let config = config(username, password, true, size);
-        let mut connector = ClientConnector::new(config.clone(), tcp.local_addr().unwrap());
+        let mut connector = ClientConnector::new(config.clone(), tcp.local_addr().unwrap())
+            .with_static_channel(
+                DrdynvcClient::new()
+                    .with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
+            );
         let mut framed = TokioFramed::new(tcp);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -79,6 +89,7 @@ impl Client {
             framed,
             stage: active_stage(result),
             image,
+            pointer: None,
         })
     }
 
@@ -102,11 +113,23 @@ impl Client {
                         .map_err(|error| error.to_string())?;
                 }
                 ActiveStageOutput::DeactivateAll => self.reactivate().await?,
+                ActiveStageOutput::PointerBitmap(pointer) => self.pointer = Some(pointer),
                 ActiveStageOutput::Terminate(reason) => return Err(reason.to_string()),
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Asks for a desktop of this size, as a resized window does. Returns false if the server is not
+    /// ready yet.
+    #[allow(dead_code, reason = "not every test changes the size")]
+    pub async fn ask_for_size(&mut self, width: u32, height: u32) -> bool {
+        let Some(request) = self.stage.encode_resize(width, height, None, None) else {
+            return false;
+        };
+        self.framed.write_all(&request.unwrap()).await.unwrap();
+        true
     }
 
     /// Follows a change of the desktop size.
@@ -207,8 +230,8 @@ pub fn config(
         audio_playback_mode: None,
         license_cache: None,
         compression_type: None,
-        enable_server_pointer: false,
-        pointer_software_rendering: true,
+        enable_server_pointer: true,
+        pointer_software_rendering: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
         rdp_version: RdpVersion::V5_PLUS,

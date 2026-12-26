@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 
 use crate::capture::{BYTES_PER_PIXEL, Frame};
 use crate::input::{Action, Held};
+use crate::pointer::{Pixels, Pointer, Shape};
 
 pub trait Message: Sized {
     /// The largest encoded size, checked before any allocation.
@@ -53,12 +54,15 @@ pub enum ToConsole {
     Capture(bool),
     /// At most [`ACTIONS_PER_MESSAGE`].
     Input(Vec<Action>),
+    /// Changes to the best resolution for a client of this size.
+    Fit(u32, u32),
 }
 
 /// From the console helper to the network process.
 pub enum FromConsole {
     Size(u32, u32),
     Image(Frame),
+    Pointer(Pointer),
 }
 
 pub const ACTIONS_PER_MESSAGE: usize = 256;
@@ -114,6 +118,10 @@ impl<'a> Fields<'a> {
             1 => Some(true),
             _ => None,
         }
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        self.array().map(u16::from_le_bytes)
     }
 
     fn u32(&mut self) -> Option<u32> {
@@ -242,6 +250,11 @@ impl Message for ToConsole {
                     encode_action(*action, output);
                 }
             }
+            Self::Fit(width, height) => {
+                output.push(2);
+                output.extend_from_slice(&width.to_le_bytes());
+                output.extend_from_slice(&height.to_le_bytes());
+            }
         }
     }
 
@@ -255,6 +268,7 @@ impl Message for ToConsole {
                 }
                 Self::Input(actions)
             }
+            2 => Self::Fit(input.u32()?, input.u32()?),
             _ => return None,
         })
     }
@@ -336,6 +350,7 @@ impl Message for FromConsole {
         let (tag, width, height, pixels): (_, _, _, &[u8]) = match self {
             Self::Size(width, height) => (0, width, height, &[]),
             Self::Image(frame) => (1, &frame.width, &frame.height, &frame.pixels),
+            Self::Pointer(pointer) => return encode_pointer(pointer, output),
         };
         output.reserve_exact(9 + pixels.len());
         output.push(tag);
@@ -346,6 +361,9 @@ impl Message for FromConsole {
 
     fn decode(input: &mut Fields<'_>) -> Option<Self> {
         let tag = input.u8()?;
+        if tag >= 2 {
+            return decode_pointer(tag, input).map(Self::Pointer);
+        }
         let (width, height) = (input.u32()?, input.u32()?);
         match tag {
             0 => Some(Self::Size(width, height)),
@@ -362,6 +380,40 @@ impl Message for FromConsole {
             _ => None,
         }
     }
+}
+
+fn encode_pointer(pointer: &Pointer, output: &mut Vec<u8>) {
+    let Pointer::Shape(shape) = pointer else {
+        return output.push(2);
+    };
+    let (tag, parts): (u8, &[&[u8]]) = match &shape.pixels {
+        Pixels::Alpha(pixels) => (3, &[pixels]),
+        Pixels::Masked { mask, color } => (4, &[mask, color]),
+    };
+    output.push(tag);
+    for number in [shape.width, shape.height, shape.hot.0, shape.hot.1] {
+        output.extend_from_slice(&number.to_le_bytes());
+    }
+    for part in parts {
+        put_bytes(output, part);
+    }
+}
+
+fn decode_pointer(tag: u8, input: &mut Fields<'_>) -> Option<Pointer> {
+    if tag == 2 {
+        return Some(Pointer::Hidden);
+    }
+    let (width, height) = (input.u16()?, input.u16()?);
+    let hot = (input.u16()?, input.u16()?);
+    let pixels = match tag {
+        3 => Pixels::Alpha(input.bytes()?),
+        4 => Pixels::Masked {
+            mask: input.bytes()?,
+            color: input.bytes()?,
+        },
+        _ => return None,
+    };
+    Shape::new(width, height, hot, pixels).map(Pointer::Shape)
 }
 
 #[cfg(test)]
@@ -403,6 +455,8 @@ mod tests {
             Action::HorizontalWheel(120),
         ]);
         let message = ToConsole::Input(actions);
+        assert_eq!(round_trip(&message), message);
+        let message = ToConsole::Fit(1920, 1080);
         assert_eq!(round_trip(&message), message);
         for on in [false, true] {
             assert_eq!(round_trip(&ToConsole::Capture(on)), ToConsole::Capture(on));
@@ -465,6 +519,28 @@ mod tests {
             (frame.width, frame.height, frame.pixels),
             (2, 1, vec![7; 8])
         );
+    }
+
+    #[test]
+    fn pointers_survive_the_trip() {
+        let shape =
+            |pixels| Pointer::Shape(Shape::new(2, 1, (1, 0), pixels).expect("valid pointer"));
+        for pointer in [
+            Pointer::Hidden,
+            shape(Pixels::Alpha(vec![7; 8])),
+            shape(Pixels::Masked {
+                mask: vec![1; 2],
+                color: vec![2; 6],
+            }),
+        ] {
+            let message = FromConsole::Pointer(pointer.clone());
+            assert!(
+                matches!(round_trip(&message), FromConsole::Pointer(other) if other == pointer)
+            );
+        }
+        // A pixel is missing.
+        let body = [3, 2, 0, 1, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4];
+        assert!(FromConsole::decode(&mut Fields(&body)).is_none());
     }
 
     #[test]

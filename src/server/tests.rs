@@ -29,8 +29,10 @@ struct Lab {
     public_key: Vec<u8>,
     requests: std::sync::mpsc::Receiver<Request>,
     captures: Arc<AtomicUsize>,
+    /// The sizes that clients asked for.
+    sizes: std::sync::mpsc::Receiver<(u32, u32)>,
     /// The sender of the current capture, which tests drop to simulate a lost desktop.
-    frames: Arc<std::sync::Mutex<Option<mpsc::Sender<Frame>>>>,
+    frames: Arc<std::sync::Mutex<Option<mpsc::Sender<Update>>>>,
 }
 
 impl Lab {
@@ -81,7 +83,7 @@ fn picture((width, height): (u32, u32)) -> Frame {
     }
 }
 
-/// Reads until the picture arrives, and checks its color and size.
+/// Reads until the picture arrives in the right color and size.
 async fn see_picture(client: &mut Client) {
     see_picture_of(client, SIZE).await;
 }
@@ -93,8 +95,10 @@ async fn see_picture_of(client: &mut Client, expected: (u32, u32)) {
         // Red, green, blue. The client may use a lower color depth.
         if pixel[2] > 240 && pixel[1] < 16 && pixel[0].abs_diff(128) < 16 {
             let size = (client.image.width(), client.image.height());
-            assert_eq!((u32::from(size.0), u32::from(size.1)), expected);
-            return;
+            // The client may still have the picture of the old size.
+            if (u32::from(size.0), u32::from(size.1)) == expected {
+                return;
+            }
         }
     }
 }
@@ -113,6 +117,7 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
     let password = disposable_password().unwrap();
     let (sender, requests) = std::sync::mpsc::channel();
     let captures = Arc::new(AtomicUsize::new(0));
+    let (wanted, sizes) = std::sync::mpsc::channel();
     let frames = Arc::new(std::sync::Mutex::new(None));
     let screen = Screen {
         size: || Ok(SIZE),
@@ -121,11 +126,14 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
             move || {
                 captures.fetch_add(1, Ordering::Relaxed);
                 let (sender, receiver) = mpsc::channel(1);
-                assert!(sender.try_send(picture(SIZE)).is_ok());
+                assert!(sender.try_send(Update::Image(picture(SIZE))).is_ok());
                 *frames.lock().unwrap() = Some(sender);
                 receiver
             }
         },
+        resize: Some(Arc::new(move |width, height| {
+            let _ = wanted.send((width, height));
+        })),
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -149,6 +157,7 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
             public_key: server.public_key,
             requests,
             captures,
+            sizes,
             frames,
         })
         .await;
@@ -288,7 +297,7 @@ async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
         height: 1,
         pixels: COLOR.to_vec(),
     };
-    assert!(sender.try_send(frame).is_ok());
+    assert!(sender.try_send(Update::Image(frame)).is_ok());
     let size = checked_size((1, 1)).unwrap();
     let control = Control::new(|_| {});
     let mut updates = Updates {
@@ -315,7 +324,7 @@ async fn session_survives_a_change_of_the_display_size() {
         see_picture(&mut client).await;
         for size in [(1280, 960), (640, 480)] {
             let frames = lab.frames.lock().unwrap().clone().unwrap();
-            assert!(frames.try_send(picture(size)).is_ok());
+            assert!(frames.try_send(Update::Image(picture(size))).is_ok());
             see_picture_of(&mut client, size).await;
         }
         assert_eq!(lab.captures(), 1);
@@ -335,6 +344,73 @@ async fn session_survives_a_change_of_the_display_size() {
         );
         viewing.stop();
         wait_for_disconnect(&mut client).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sizes_of_the_client_window_are_passed_on() {
+    with_server(async |lab| {
+        let mut client = lab.connect().await;
+        assert_eq!(lab.sizes.try_recv(), Ok((800, 600)));
+        let _viewing = lab.admit().await;
+        see_picture(&mut client).await;
+        for (size, shown) in [((1300, 851), (1280, 800)), ((640, 480), (640, 480))] {
+            while !client.ask_for_size(size.0, size.1).await {
+                client.read().await.unwrap();
+            }
+            loop {
+                if let Ok(asked) = lab.sizes.try_recv() {
+                    assert_eq!(asked, size);
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+            // Works after a change of size too.
+            let frames = lab.frames.lock().unwrap().clone().unwrap();
+            assert!(frames.try_send(Update::Image(picture(shown))).is_ok());
+            see_picture_of(&mut client, shown).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn client_gets_the_shape_of_the_pointer() {
+    use crate::pointer::Shape;
+
+    with_server(async |lab| {
+        let mut client = lab.connect().await;
+        let _viewing = lab.admit().await;
+        see_picture(&mut client).await;
+        let shape = |pixels| Pointer::Shape(Shape::new(2, 1, (1, 0), pixels).unwrap());
+        // Red and transparent, black and white.
+        for (pixels, expected) in [
+            (
+                Pixels::Alpha(vec![0, 0, 255, 255, 0, 0, 0, 0]),
+                [255, 0, 0, 255, 0, 0, 0, 0],
+            ),
+            (
+                Pixels::Masked {
+                    mask: vec![0, 0],
+                    color: vec![0, 0, 0, 255, 255, 255],
+                },
+                [0, 0, 0, 255, 255, 255, 255, 255],
+            ),
+        ] {
+            let updates = lab.frames.lock().unwrap().clone().unwrap();
+            assert!(updates.try_send(Update::Pointer(shape(pixels))).is_ok());
+            client.pointer = None;
+            let pointer = loop {
+                client.read().await.unwrap();
+                if let Some(pointer) = &client.pointer {
+                    break pointer;
+                }
+            };
+            assert_eq!((pointer.width, pointer.height), (2, 1));
+            assert_eq!((pointer.hotspot_x, pointer.hotspot_y), (1, 0));
+            assert_eq!(pointer.bitmap_data, expected);
+        }
     })
     .await;
 }
