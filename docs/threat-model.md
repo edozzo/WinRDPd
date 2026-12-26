@@ -33,7 +33,11 @@ An administrator, or malware already running as the user, is out of scope: both 
 | Bug in the network code | It runs as LOCAL SERVICE without privileges, with low integrity and without child processes. Without a login verified by the service it has no access to the console. | Checked on the installed service, `ipc` fuzz target for its messages |
 | Theft of Windows passwords | The network process sees the password of whoever logs in, so a fault there exposes it. The service and the login library keep it until the login, at most 30 seconds. It is never stored or logged. | Accepted, inherent to CredSSP |
 | Fault in the login library | Windows loads it into every login screen, so a crash could hinder all logins. It is small, does nothing without the service and ignores UAC prompts. | Tested on one computer |
-| Desktop of another user | A client sees the console only while its own user, or nobody, is logged in there. | Tested on the installed service || Valid but unauthorized account | Authorize by SID, deny by default. | Tested in the synthetic server |
+| Desktop of another user | A client sees the console only while its own user, or nobody, is logged in there. | Tested on the installed service |
+| Valid but unauthorized account | Authorize by SID, deny by default. | Tested in the synthetic server |
+| Files of the client | Accept only relative paths that stay in the target directory and name no device. Refuse the whole list otherwise. The names arrive when the client copies, the content only when somebody pastes. | Tested in `winrdpd` over loopback, `ipc` fuzz target for its messages |
+| Pasted files that are malicious | None: they are not marked as coming from another computer, so Windows may not warn before it opens them. | Accepted for the dedicated virtual machine |
+| Files of the desktop | The client can read only what somebody at the desktop copied, through a process with the rights of the user. Links inside a copied directory are left out. | Reading by list and index tested in `winrdpd` with a fake desktop |
 | Forged delegated identity | See below. | Tested in the synthetic server |
 | Session takeover | Use `ConnectionPolicy::Reject`. The upstream default with NLA is `Preempt`. | Tested in the synthetic server |
 | Password guessing | Five failures block an address for ten minutes, before the Windows lockout policy applies. `winrdpd serve` uses a random password of 100 bits. | Limit tested in `winrdpd` with a fake screen |

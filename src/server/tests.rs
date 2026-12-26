@@ -4,7 +4,9 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, ClipboardFormatName};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardFormatName, FileDescriptor,
+};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_pdu::input::mouse::PointerFlags;
@@ -16,7 +18,7 @@ use ironrdp_server::ServerEventSender;
 use super::client::Client;
 use super::*;
 use crate::input::{Action, Held};
-use crate::share::{Format, Share};
+use crate::share::{File, Format, Kind, Share};
 use crate::viewing::Viewing;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -399,7 +401,7 @@ async fn next_share(lab: &Lab, client: &mut Client) -> Share {
         if let Ok(share) = lab.shared.try_recv() {
             return share;
         }
-        let _ = timeout(Duration::from_millis(10), client.read()).await;
+        let _ = client.read_within(Duration::from_millis(10)).await;
     }
 }
 
@@ -448,6 +450,175 @@ async fn content_is_copied_in_both_directions() {
                 }
             );
         }
+    })
+    .await;
+}
+
+fn file_list() -> ClipboardFormat {
+    ClipboardFormat::new(ClipboardFormatId::new(0)).with_name(ClipboardFormatName::FILE_LIST)
+}
+
+fn two_files() -> Vec<File> {
+    let file = |path: &str, kind| File {
+        path: path.to_owned(),
+        kind,
+        modified: 5,
+    };
+    vec![
+        file("è", Kind::Directory),
+        file("è\\data", Kind::File(Some(6))),
+    ]
+}
+
+/// Waits until the client reads from a file of the desktop.
+async fn answer_read(lab: &Lab, expected: (u32, u32, u64, u32), answer: Option<&[u8]>) {
+    loop {
+        if let Ok(Share::Read {
+            id,
+            list,
+            index,
+            position,
+            length,
+        }) = lab.shared.try_recv()
+        {
+            assert_eq!((list, index, position, length), expected);
+            let bytes = answer.map(<[u8]>::to_vec);
+            return lab.clipboard.receive(Share::Content { id, bytes });
+        }
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn client_reads_files_of_the_desktop() {
+    with_server(async |lab| {
+        let list = 5;
+        let files = two_files();
+        lab.clipboard.receive(Share::Files { list, files });
+        let mut client = lab.connect().await;
+        client.paste(file_list()).await.unwrap();
+        let (files, lock) = client.clipboard.lock().unwrap().remote_files.clone();
+        assert!(lock.is_some());
+        let names: Vec<_> = files
+            .iter()
+            .map(|file| (file.relative_path.as_deref(), &*file.name, file.file_size))
+            .collect();
+        assert_eq!(names, [(None, "è", None), (Some("è"), "data", Some(6))]);
+
+        let size = client.read_file(lock, 1, None).await.unwrap();
+        assert_eq!(size, 6_u64.to_le_bytes());
+        // A directory has no content.
+        assert_eq!(client.read_file(lock, 0, None).await, None);
+        let (part, ()) = tokio::join!(
+            client.read_file(lock, 1, Some((2, 3))),
+            answer_read(&lab, (list, 1, 2, 3), Some(b"cde"))
+        );
+        assert_eq!(part.unwrap(), b"cde");
+
+        // The lock keeps the old list after the desktop copied something else.
+        let mut files = two_files();
+        files[1].kind = Kind::File(Some(1 << 40));
+        lab.clipboard.receive(Share::Files { list: 6, files });
+        let (part, ()) = tokio::join!(
+            client.read_file(lock, 1, Some((0, 1))),
+            answer_read(&lab, (list, 1, 0, 1), None)
+        );
+        assert_eq!(part, None);
+        // More than fits into a message.
+        client.paste(file_list()).await.unwrap();
+        let lock = client.clipboard.lock().unwrap().remote_files.1;
+        assert_eq!(client.read_file(lock, 1, Some((0, 1 << 30))).await, None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn desktop_reads_files_of_the_client_until_it_leaves() {
+    with_server(async |lab| {
+        let mut client = lab.connect().await;
+        let nothing = Share::Offer(Vec::new());
+        assert_eq!(next_share(&lab, &mut client).await, nothing);
+        // The channel of the client needs the answer to its first offer.
+        settle(&mut client).await;
+        let file = |name: &str| FileDescriptor::new(name).with_file_size(6);
+        // The desktop never learns of a list with a dangerous name.
+        client
+            .copy_files(vec![(file("nul.txt"), b"abcdef".to_vec())])
+            .await;
+        assert_eq!(next_share(&lab, &mut client).await, nothing);
+        let data = file("data").with_relative_path("..\\è");
+        client.copy_files(vec![(data, b"abcdef".to_vec())]).await;
+        assert_eq!(next_share(&lab, &mut client).await, nothing);
+        let share = next_share(&lab, &mut client).await;
+        let Share::Files { list, files } = share.clone() else {
+            panic!("{share:?}")
+        };
+        let kind = Kind::File(Some(6));
+        let expected = File {
+            path: "è\\data".to_owned(),
+            kind,
+            modified: 0,
+        };
+        assert_eq!(files, [expected]);
+        lab.clipboard.desktop_started();
+        assert_eq!(next_share(&lab, &mut client).await, share);
+
+        let read = |id, list| Share::Read {
+            id,
+            list,
+            index: 0,
+            position: 2,
+            length: 3,
+        };
+        for (id, list, expected) in [(7, list, Some(b"cde".to_vec())), (8, list + 1, None)] {
+            lab.clipboard.receive(read(id, list));
+            let bytes = expected;
+            let answer = next_share(&lab, &mut client).await;
+            assert_eq!(answer, Share::Content { id, bytes });
+        }
+
+        // A program that pastes does not wait for a client that left.
+        client.clipboard.lock().unwrap().is_silent = true;
+        lab.clipboard.receive(read(9, list));
+        for _ in 0..10 {
+            let _ = client.read_within(Duration::from_millis(20)).await;
+        }
+        drop(client);
+        let mut last = Vec::new();
+        while last.len() < 2 {
+            last.extend(lab.shared.try_recv());
+            sleep(Duration::from_millis(10)).await;
+        }
+        let bytes = None;
+        assert_eq!(last, [Share::Content { id: 9, bytes }, nothing]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn desktop_reads_large_parts() {
+    const LENGTH: usize = 512 * 1024;
+    with_server(async |lab| {
+        let mut client = lab.connect().await;
+        settle(&mut client).await;
+        let content: Vec<u8> = (0..LENGTH).map(|at| (at % 251) as u8).collect();
+        let file = FileDescriptor::new("data").with_file_size(LENGTH as u64);
+        client.copy_files(vec![(file, content.clone())]).await;
+        let list = loop {
+            if let Share::Files { list, .. } = next_share(&lab, &mut client).await {
+                break list;
+            }
+        };
+        lab.clipboard.receive(Share::Read {
+            id: 7,
+            list,
+            index: 0,
+            position: 0,
+            length: LENGTH as u32,
+        });
+        let answer = next_share(&lab, &mut client).await;
+        let bytes = Some(content);
+        assert!(answer == Share::Content { id: 7, bytes });
     })
     .await;
 }
@@ -555,9 +726,18 @@ async fn type_line(client: &mut Client, text: &str) {
 
 /// Reads until nothing new arrives for a moment.
 async fn settle(client: &mut Client) {
-    while let Ok(result) = timeout(Duration::from_millis(500), client.read()).await {
+    while let Some(result) = client.read_within(Duration::from_millis(500)).await {
         result.unwrap();
     }
+}
+
+/// Reads until the form looks different, and returns how it looks then.
+async fn see_change(client: &mut Client, previous: &[u8]) -> Vec<u8> {
+    while client.image.data() == previous {
+        client.read().await.unwrap();
+    }
+    settle(client).await;
+    client.image.data().to_vec()
 }
 
 #[tokio::test]
@@ -565,13 +745,12 @@ async fn client_without_nla_sees_the_desktop_only_after_the_form() {
     with_form(async |lab| {
         let mut client = lab.connect_without_nla("").await.unwrap();
         let _viewing = lab.admit().await;
-        settle(&mut client).await;
-        let form = client.image.data().to_vec();
+        let blank = client.image.data().to_vec();
+        let form = see_change(&mut client, &blank).await;
         assert!(form.chunks(4).any(|pixel| pixel != &form[..4]), "blank");
 
         type_line(&mut client, "wrong").await;
-        settle(&mut client).await;
-        assert!(client.image.data() != form, "the form reports no failure");
+        see_change(&mut client, &form).await;
         // Neither an image of the desktop nor input to it.
         assert_eq!(lab.captures(), 0);
         assert!(lab.actions.lock().unwrap().is_empty());
@@ -620,8 +799,9 @@ async fn guessing_in_the_form_blocks_the_address() {
                 sleep(Duration::from_millis(50)).await;
             };
             let _viewing = lab.admit().await;
+            let mut form = client.image.data().to_vec();
             for _ in 0..tries {
-                settle(&mut client).await;
+                form = see_change(&mut client, &form).await;
                 type_line(&mut client, "wrong").await;
             }
             if tries == 3 {

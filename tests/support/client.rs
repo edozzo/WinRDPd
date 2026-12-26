@@ -4,11 +4,14 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use bytes::BytesMut;
 use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend};
 use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardGeneralCapabilityFlags, FileContentsRequest, FileContentsResponse,
-    FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
+    ClipboardFormat, ClipboardGeneralCapabilityFlags, FileContentsFlags, FileContentsRequest,
+    FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId,
+    OwnedFormatDataResponse,
 };
 use ironrdp_cliprdr::{CliprdrClient, CliprdrSvcMessages};
 use ironrdp_connector::connection_activation::{
@@ -23,6 +26,7 @@ use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
+use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp_pdu::ironrdp_core::WriteBuf;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
@@ -33,6 +37,7 @@ use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_tokio::{FramedWrite as _, TokioFramed, single_sequence_step};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 
 pub struct Client {
     pub framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
@@ -139,11 +144,20 @@ impl Client {
 
     /// Processes the next server PDU into the image. The error tells how the session ended.
     pub async fn read(&mut self) -> Result<(), String> {
-        let (action, payload) = self
-            .framed
-            .read_pdu()
-            .await
-            .map_err(|error| error.to_string())?;
+        let pdu = self.framed.read_pdu().await;
+        self.process(pdu).await
+    }
+
+    /// Like [`Self::read`], but returns `None` if nothing arrives in time. A timeout around the
+    /// whole method could also interrupt an answer to the server and lose it.
+    #[allow(dead_code, reason = "not every test waits")]
+    pub async fn read_within(&mut self, limit: Duration) -> Option<Result<(), String>> {
+        let pdu = timeout(limit, self.framed.read_pdu()).await.ok()?;
+        Some(self.process(pdu).await)
+    }
+
+    async fn process(&mut self, pdu: std::io::Result<(Action, BytesMut)>) -> Result<(), String> {
+        let (action, payload) = pdu.map_err(|error| error.to_string())?;
         let outputs = self
             .stage
             .process(&mut self.image, action, &payload, None)
@@ -190,6 +204,48 @@ impl Client {
             }
             self.read().await.unwrap();
         }
+        self.next_answer().await
+    }
+
+    /// Offers files, which replace the old content.
+    #[allow(dead_code, reason = "not every test uses files")]
+    pub async fn copy_files(&mut self, files: Vec<(FileDescriptor, Vec<u8>)>) {
+        {
+            let mut clipboard = self.clipboard.lock().unwrap();
+            let descriptions = files.iter().map(|(file, _)| file.clone()).collect();
+            clipboard.files = files;
+            let offer = ClipboardMessage::SendInitiateFileCopy(descriptions);
+            clipboard.outgoing.push_back(offer);
+        }
+        self.send_clipboard().await.unwrap();
+    }
+
+    /// Reads a part of a file that the server offered, or its size.
+    #[allow(dead_code, reason = "not every test uses files")]
+    pub async fn read_file(
+        &mut self,
+        lock: Option<u32>,
+        index: i32,
+        part: Option<(u64, u32)>,
+    ) -> Option<Vec<u8>> {
+        let (position, requested_size) = part.unwrap_or((0, 8));
+        let request = FileContentsRequest {
+            stream_id: 77,
+            index,
+            flags: match part {
+                Some(_) => FileContentsFlags::RANGE,
+                None => FileContentsFlags::SIZE,
+            },
+            position,
+            requested_size,
+            data_id: lock,
+        };
+        let request = ClipboardMessage::SendFileContentsRequest(request);
+        self.clipboard.lock().unwrap().outgoing.push_back(request);
+        self.next_answer().await
+    }
+
+    async fn next_answer(&mut self) -> Option<Vec<u8>> {
         self.send_clipboard().await.unwrap();
         loop {
             if let Some(answer) = self.clipboard.lock().unwrap().answers.pop_front() {
@@ -209,6 +265,13 @@ impl Client {
                 ClipboardMessage::SendInitiateCopy(formats) => channel.initiate_copy(&formats),
                 ClipboardMessage::SendFormatData(data) => channel.submit_format_data(data),
                 ClipboardMessage::SendInitiatePaste(format) => channel.initiate_paste(format),
+                ClipboardMessage::SendInitiateFileCopy(files) => channel.initiate_file_copy(files),
+                ClipboardMessage::SendFileContentsRequest(request) => {
+                    channel.request_file_contents(request)
+                }
+                ClipboardMessage::SendFileContentsResponse(response) => {
+                    channel.submit_file_contents(response)
+                }
                 other => panic!("unexpected {other:?}"),
             }
             .unwrap();
@@ -299,6 +362,9 @@ impl RdpsndClientHandler for Speaker {
 #[derive(Debug, Default)]
 pub struct ClientClipboard {
     content: Vec<(ClipboardFormat, Vec<u8>)>,
+    files: Vec<(FileDescriptor, Vec<u8>)>,
+    /// The last list of files of the server, and the lock that keeps them available.
+    pub remote_files: (Vec<FileDescriptor>, Option<u32>),
     /// What the server offered last.
     pub offered: Vec<ClipboardFormat>,
     /// What the server sent for each request, in order.
@@ -329,6 +395,9 @@ impl CliprdrBackend for ClipboardBackend {
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
         ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+            | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
+            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
+            | ClipboardGeneralCapabilityFlags::HUGE_FILE_SUPPORT_ENABLED
     }
 
     fn on_ready(&mut self) {}
@@ -366,8 +435,31 @@ impl CliprdrBackend for ClipboardBackend {
         self.0.lock().unwrap().answers.push_back(answer);
     }
 
-    fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
-    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], lock: Option<u32>) {
+        let mut clipboard = self.0.lock().unwrap();
+        clipboard.remote_files = (files.to_vec(), lock);
+        clipboard.answers.push_back(Some(Vec::new()));
+    }
+
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        let mut clipboard = self.0.lock().unwrap();
+        if clipboard.is_silent {
+            return;
+        }
+        let content = &clipboard.files[request.index as usize].1;
+        let start = content.len().min(request.position as usize);
+        let end = content.len().min(start + request.requested_size as usize);
+        let part = content[start..end].to_vec();
+        let response = FileContentsResponse::new_data_response(request.stream_id, part);
+        let response = ClipboardMessage::SendFileContentsResponse(response);
+        clipboard.outgoing.push_back(response);
+    }
+
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        let answer = (!response.is_error()).then(|| response.data().to_vec());
+        self.0.lock().unwrap().answers.push_back(answer);
+    }
+
     fn on_lock(&mut self, _: LockDataId) {}
     fn on_unlock(&mut self, _: LockDataId) {}
 }

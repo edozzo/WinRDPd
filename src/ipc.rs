@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use crate::capture::{BYTES_PER_PIXEL, Frame};
 use crate::input::{Action, Held};
 use crate::pointer::{Pixels, Pointer, Shape};
-use crate::share::{CONTENT_LIMIT, Format, Share};
+use crate::share::{CONTENT_LIMIT, FILE_LIMIT, File, Format, Kind, Share, is_safe_path};
 use crate::sound::{BLOCK_LIMIT, FRAME};
 
 pub trait Message: Sized {
@@ -473,7 +473,7 @@ impl Message for FromSession {
     }
 }
 
-/// Uses the tags 0 to 3.
+/// Uses the tags 0 to 3, 6 and 7.
 fn encode_share(share: &Share, output: &mut Vec<u8>) {
     let (tag, id) = match share {
         Share::Offer(formats) => {
@@ -483,6 +483,8 @@ fn encode_share(share: &Share, output: &mut Vec<u8>) {
         Share::Request { id, .. } => (1, id),
         Share::Content { id, bytes: None } => (2, id),
         Share::Content { id, bytes: Some(_) } => (3, id),
+        Share::Files { list, .. } => (6, list),
+        Share::Read { id, .. } => (7, id),
     };
     output.push(tag);
     output.extend_from_slice(&id.to_le_bytes());
@@ -491,6 +493,19 @@ fn encode_share(share: &Share, output: &mut Vec<u8>) {
         Share::Content {
             bytes: Some(bytes), ..
         } => put_bytes(output, bytes),
+        Share::Files { files, .. } => files.iter().for_each(|file| encode_file(file, output)),
+        Share::Read {
+            list,
+            index,
+            position,
+            length,
+            ..
+        } => {
+            output.extend_from_slice(&list.to_le_bytes());
+            output.extend_from_slice(&index.to_le_bytes());
+            output.extend_from_slice(&position.to_le_bytes());
+            output.extend_from_slice(&length.to_le_bytes());
+        }
         _ => {}
     }
 }
@@ -520,7 +535,53 @@ fn decode_share(tag: u8, input: &mut Fields<'_>) -> Option<Share> {
             id: input.u32()?,
             bytes: Some(input.bytes()?),
         },
+        6 => {
+            let list = input.u32()?;
+            let mut files = Vec::new();
+            while !input.0.is_empty() {
+                if files.len() == FILE_LIMIT {
+                    return None;
+                }
+                files.push(decode_file(input)?);
+            }
+            Share::Files { list, files }
+        }
+        7 => Share::Read {
+            id: input.u32()?,
+            list: input.u32()?,
+            index: input.u32()?,
+            position: input.array().map(u64::from_le_bytes)?,
+            length: input
+                .u32()
+                .filter(|length| (1..=CONTENT_LIMIT).contains(&(*length as usize)))?,
+        },
         _ => return None,
+    })
+}
+
+fn encode_file(file: &File, output: &mut Vec<u8>) {
+    put_bytes(output, file.path.as_bytes());
+    output.extend_from_slice(&file.modified.to_le_bytes());
+    match file.kind {
+        Kind::Directory => output.push(0),
+        Kind::File(None) => output.push(1),
+        Kind::File(Some(size)) => {
+            output.push(2);
+            output.extend_from_slice(&size.to_le_bytes());
+        }
+    }
+}
+
+fn decode_file(input: &mut Fields<'_>) -> Option<File> {
+    Some(File {
+        path: input.text().filter(|path| is_safe_path(path))?,
+        modified: input.array().map(u64::from_le_bytes)?,
+        kind: match input.u8()? {
+            0 => Kind::Directory,
+            1 => Kind::File(None),
+            2 => Kind::File(Some(input.array().map(u64::from_le_bytes)?)),
+            _ => return None,
+        },
     })
 }
 
@@ -699,6 +760,40 @@ mod tests {
         assert!(FromConsole::decode(&mut Fields(&body)).is_none());
     }
 
+    fn file(path: &str, kind: Kind) -> File {
+        File {
+            path: path.to_owned(),
+            kind,
+            modified: 5,
+        }
+    }
+
+    #[test]
+    fn dangerous_file_messages_are_refused() {
+        let is_accepted = |share| {
+            let mut bytes = Vec::new();
+            send(&mut bytes, &ToSession::Share(share)).unwrap();
+            receive::<ToSession>(&mut bytes.as_slice()).is_ok()
+        };
+        let list = |path, count| Share::Files {
+            list: 0,
+            files: vec![file(path, Kind::Directory); count],
+        };
+        assert!(is_accepted(list("a", FILE_LIMIT)));
+        assert!(!is_accepted(list("a", FILE_LIMIT + 1)));
+        assert!(!is_accepted(list("..\\a", 1)));
+        for (length, expected) in [(0, false), (1, true), (u32::MAX, false)] {
+            let read = Share::Read {
+                id: 0,
+                list: 0,
+                index: 0,
+                position: 0,
+                length,
+            };
+            assert_eq!(is_accepted(read), expected, "{length}");
+        }
+    }
+
     #[test]
     fn clipboard_survives_the_trip() {
         for share in [
@@ -712,6 +807,21 @@ mod tests {
             Share::Content {
                 id: 7,
                 bytes: Some(vec![1, 2]),
+            },
+            Share::Files {
+                list: 3,
+                files: vec![
+                    file("a", Kind::Directory),
+                    file("a\\è", Kind::File(Some(1 << 40))),
+                    file("b", Kind::File(None)),
+                ],
+            },
+            Share::Read {
+                id: 7,
+                list: 3,
+                index: 1,
+                position: 1 << 33,
+                length: 512,
             },
         ] {
             let message = ToSession::Share(share.clone());

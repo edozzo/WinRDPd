@@ -2,8 +2,11 @@
 
 #![allow(unsafe_code, reason = "the clipboard is only reachable through FFI")]
 
+mod files;
+
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -20,10 +23,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::System::Ole::OleInitialize;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG,
-    PostMessageW, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE,
-    WM_RENDERFORMAT, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowThreadProcessId,
+    HWND_MESSAGE, MSG, PostMessageW, RegisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_RENDERFORMAT, WNDCLASSW,
 };
 use windows::core::{Error, HSTRING, Result, w};
 
@@ -36,6 +41,8 @@ const WM_SHARE: u32 = WM_APP;
 const PASTE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Other programs open the clipboard only for a moment.
 const OPEN_TIMEOUT: Duration = Duration::from_millis(500);
+/// Lists of files that a transfer may still use after somebody copied something else.
+const LIST_LIMIT: usize = 4;
 
 struct Clipboard {
     incoming: Receiver<Share>,
@@ -43,6 +50,10 @@ struct Clipboard {
     postponed: VecDeque<Share>,
     send: Box<dyn Fn(Share)>,
     last_request: u32,
+    /// Files that programs here copied, with the number of each list. The client can read only
+    /// these.
+    lists: VecDeque<(u32, Vec<PathBuf>)>,
+    last_list: u32,
 }
 
 thread_local! {
@@ -74,7 +85,11 @@ pub fn run(send: impl Fn(Share) + 'static, connected: impl FnOnce(Client)) -> Re
         postponed: VecDeque::new(),
         send: Box::new(send),
         last_request: 0,
+        lists: VecDeque::new(),
+        last_list: 0,
     }));
+    // SAFETY: this thread uses no other kind of COM, and never ends before the process.
+    unsafe { OleInitialize(None) }?;
     let window = open_window()?;
     // SAFETY: the window is live and belongs to this thread.
     unsafe { AddClipboardFormatListener(window) }?;
@@ -158,15 +173,37 @@ fn with_clipboard(action: impl FnOnce(&mut Clipboard)) {
 
 impl Clipboard {
     /// Tells the client what another program copied.
-    fn offer(&self, window: HWND) {
-        if is_own(window) {
+    fn offer(&mut self, window: HWND) {
+        if is_own() {
             return;
+        }
+        match self.offer_files(window) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => log(&format!("cannot copy files: {error}")),
         }
         let available = Format::ALL.into_iter().filter(|format| {
             // SAFETY: the function has no preconditions.
             unsafe { IsClipboardFormatAvailable(number(*format)) }.is_ok()
         });
         (self.send)(Share::Offer(available.collect()));
+    }
+
+    /// Returns whether there are files.
+    fn offer_files(&mut self, window: HWND) -> Result<bool> {
+        let paths = files::copied(window)?;
+        if paths.is_empty() {
+            return Ok(false);
+        }
+        let (files, paths) = files::describe(paths)?.into_iter().unzip();
+        self.last_list = self.last_list.wrapping_add(1);
+        let list = self.last_list;
+        self.lists.push_back((list, paths));
+        if self.lists.len() > LIST_LIMIT {
+            self.lists.pop_front();
+        }
+        (self.send)(Share::Files { list, files });
+        Ok(true)
     }
 
     fn receive(&mut self, window: HWND) {
@@ -183,13 +220,36 @@ impl Clipboard {
                 }
                 Share::Request { id, format } => {
                     // The client has its own content already.
-                    let bytes = if is_own(window) {
+                    let bytes = if is_own() {
                         None
                     } else {
                         read(window, format)
                             .inspect_err(|error| log(&format!("cannot copy {format:?}: {error}")))
                             .ok()
                     };
+                    (self.send)(Share::Content { id, bytes });
+                }
+                Share::Files { list, files } => {
+                    if let Err(error) = files::take_over(list, files) {
+                        log(&format!("the clipboard stays: {error}"));
+                    }
+                }
+                Share::Read {
+                    id,
+                    list,
+                    index,
+                    position,
+                    length,
+                } => {
+                    let list = self.lists.iter().find(|(number, _)| *number == list);
+                    let path = list.and_then(|(_, paths)| paths.get(index as usize));
+                    let bytes = path.and_then(|path| {
+                        files::read(path, position, length as usize)
+                            .inspect_err(|error| {
+                                log(&format!("cannot read a copied file: {error}"))
+                            })
+                            .ok()
+                    });
                     (self.send)(Share::Content { id, bytes });
                 }
                 // The program that waited for it gave up.
@@ -207,36 +267,45 @@ impl Clipboard {
         else {
             return;
         };
+        let bytes = self.ask(|id| Share::Request { id, format });
+        if let Some(bytes) = bytes.and_then(|bytes| checked(format, bytes))
+            && let Err(error) = write(format, &bytes)
+        {
+            log(&format!("cannot paste {format:?}: {error}"));
+        }
+    }
+
+    /// Waits for the answer of the client.
+    fn ask(&mut self, question: impl FnOnce(u32) -> Share) -> Option<Vec<u8>> {
         self.last_request = self.last_request.wrapping_add(1);
         let request = self.last_request;
-        (self.send)(Share::Request {
-            id: request,
-            format,
-        });
+        (self.send)(question(request));
         let start = Instant::now();
         while let Some(left) = PASTE_TIMEOUT.checked_sub(start.elapsed()) {
             match self.incoming.recv_timeout(left) {
-                Ok(Share::Content { id, bytes }) if id == request => {
-                    if let Some(bytes) = bytes.and_then(|bytes| checked(format, bytes))
-                        && let Err(error) = write(format, &bytes)
-                    {
-                        log(&format!("cannot paste {format:?}: {error}"));
-                    }
-                    return;
-                }
+                Ok(Share::Content { id, bytes }) if id == request => return bytes,
                 Ok(Share::Content { .. }) => {}
                 Ok(other) => self.postponed.push_back(other),
                 Err(_) => break,
             }
         }
         log("the client did not send what it copied");
+        None
     }
 }
 
 /// Whether the clipboard holds what the client copied.
-fn is_own(window: HWND) -> bool {
-    // SAFETY: the function has no preconditions. It fails if nobody owns the clipboard.
-    unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == window)
+fn is_own() -> bool {
+    let mut process = 0;
+    // SAFETY: the functions accept any window, and the out pointer is a live local. The first one
+    // fails if nobody owns the clipboard. For files the owner is a window that Windows created.
+    unsafe {
+        let Ok(owner) = GetClipboardOwner() else {
+            return false;
+        };
+        GetWindowThreadProcessId(owner, Some(&mut process));
+        process == GetCurrentProcessId()
+    }
 }
 
 fn number(format: Format) -> u32 {
@@ -274,7 +343,7 @@ impl Drop for Open {
 /// Announces what the client copied. Windows asks for the content when somebody pastes.
 fn take_over(window: HWND, formats: &[Format]) -> Result<()> {
     // A client that copied nothing must not delete what a program here copied.
-    if formats.is_empty() && !is_own(window) {
+    if formats.is_empty() && !is_own() {
         return Ok(());
     }
     let _open = Open::new(window)?;
@@ -312,21 +381,30 @@ fn read(window: HWND, format: Format) -> Result<Vec<u8>> {
 
 /// Only for WM_RENDERFORMAT, where the clipboard is already open.
 fn write(format: Format, bytes: &[u8]) -> Result<()> {
-    // SAFETY: the new memory has the size of the bytes and is not shared yet. The clipboard takes it
-    // over, and it is freed here only if that failed.
+    let memory = memory_with(bytes)?;
+    // SAFETY: the clipboard takes the memory over, and it is freed here only if that failed.
     unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
-        let start = GlobalLock(memory).cast::<u8>();
-        let result = if start.is_null() {
-            Err(Error::from_thread())
-        } else {
-            start.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-            let _ = GlobalUnlock(memory);
-            SetClipboardData(number(format), Some(HANDLE(memory.0))).map(|_| ())
-        };
+        let result = SetClipboardData(number(format), Some(HANDLE(memory.0)));
         if result.is_err() {
             let _ = GlobalFree(Some(memory));
         }
-        result
+        result.map(|_| ())
+    }
+}
+
+/// Returns new memory that the caller must pass on or free.
+fn memory_with(bytes: &[u8]) -> Result<HGLOBAL> {
+    // SAFETY: the new memory has the size of the bytes and is not shared yet.
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
+        let start = GlobalLock(memory).cast::<u8>();
+        if start.is_null() {
+            let error = Error::from_thread();
+            let _ = GlobalFree(Some(memory));
+            return Err(error);
+        }
+        start.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        let _ = GlobalUnlock(memory);
+        Ok(memory)
     }
 }

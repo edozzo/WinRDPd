@@ -10,7 +10,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use client::Client;
-use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFileAttributes, ClipboardFormat, ClipboardFormatId, ClipboardFormatName,
+    FileDescriptor,
+};
 use ironrdp_connector::DesktopSize;
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
 use ironrdp_tokio::FramedWrite as _;
@@ -53,7 +56,7 @@ async fn watch(client: &mut Client, duration: Duration) -> (Vec<u8>, usize) {
     let start = Instant::now();
     let mut updates = 0;
     while let Some(left) = duration.checked_sub(start.elapsed()) {
-        if let Ok(result) = timeout(left, client.read()).await {
+        if let Some(result) = client.read_within(left).await {
             result.unwrap();
             updates += 1;
         }
@@ -207,6 +210,74 @@ async fn text_is_copied_in_both_directions() {
         .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
         .collect();
     assert_eq!(String::from_utf16(&units).unwrap(), format!("{TEXT}\0"));
+}
+
+#[tokio::test]
+#[ignore = "needs the installed service and opens an Explorer window"]
+async fn files_are_copied_in_both_directions() {
+    const PASTE: Duration = Duration::from_secs(8);
+    // Every user can read and write there.
+    let root = Path::new(r"C:\Users\Public\winrdpd-files");
+    fs::create_dir_all(root).unwrap();
+    // Larger than one part.
+    let content: Vec<u8> = (0..3_000_000_u32).map(|at| (at % 251) as u8).collect();
+
+    let mut client = log_in().await;
+    watch(&mut client, LOGIN).await;
+    run_dialog(&mut client, &format!("explorer {}", root.display())).await;
+    // Enter.
+    press(&mut client, &[(0x1C, NO_FLAGS)]).await;
+    watch(&mut client, Duration::from_secs(5)).await;
+    let directory = FileDescriptor::new("però").with_attributes(ClipboardFileAttributes::DIRECTORY);
+    let file = FileDescriptor::new("data.bin")
+        .with_relative_path("però")
+        .with_file_size(content.len() as u64);
+    client
+        .copy_files(vec![(directory, Vec::new()), (file, content.clone())])
+        .await;
+    watch(&mut client, PAUSE).await;
+    press(&mut client, &[CONTROL, (0x2F, NO_FLAGS)]).await;
+    let start = Instant::now();
+    let pasted = loop {
+        watch(&mut client, PAUSE / 4).await;
+        let pasted = fs::read(root.join("però").join("data.bin")).unwrap_or_default();
+        // Explorer gives the file its size first.
+        if pasted == content || start.elapsed() > PASTE {
+            break pasted;
+        }
+    };
+    println!("{} bytes pasted after {:?}", pasted.len(), start.elapsed());
+
+    client.clipboard.lock().unwrap().offered.clear();
+    // Select everything and copy.
+    press(&mut client, &[CONTROL, (0x1E, NO_FLAGS)]).await;
+    watch(&mut client, PAUSE).await;
+    press(&mut client, &[CONTROL, (0x2E, NO_FLAGS)]).await;
+    let list =
+        ClipboardFormat::new(ClipboardFormatId::new(0)).with_name(ClipboardFormatName::FILE_LIST);
+    let copied = timeout(PASTE, async {
+        client.paste(list).await?;
+        let (files, lock) = client.clipboard.lock().unwrap().remote_files.clone();
+        let names: Vec<_> = files.iter().map(|file| file.name.clone()).collect();
+        println!("copied {names:?}");
+        let part = Some((1_000_000, 2_000_000));
+        client.read_file(lock, names.len() as i32 - 1, part).await
+    })
+    .await;
+    // Alt+F4 closes the window.
+    press(&mut client, &[(0x38, NO_FLAGS), (0x3E, NO_FLAGS)]).await;
+    // Explorer lets go of the directory a moment later.
+    let start = Instant::now();
+    while let Err(error) = fs::remove_dir_all(root) {
+        assert!(start.elapsed() < PASTE, "{error}");
+        watch(&mut client, PAUSE).await;
+    }
+    assert!(pasted == content, "wrong content on the desktop");
+    let copied = copied.expect("nothing was copied").expect("no content");
+    assert!(
+        copied == content[1_000_000..],
+        "wrong content on the client"
+    );
 }
 
 #[tokio::test]

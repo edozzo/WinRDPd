@@ -29,6 +29,26 @@ impl Format {
     }
 }
 
+/// Bounds the memory that a list of files takes.
+pub const FILE_LIMIT: usize = 10_000;
+
+/// A file or directory that somebody copied. Its content stays where it is until somebody pastes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct File {
+    /// Relative, with `\` between the parts, and accepted by [`is_safe_path`].
+    pub path: String,
+    pub kind: Kind,
+    /// In the units of Windows, or 0 if unknown.
+    pub modified: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Directory,
+    /// Not every client tells the size.
+    File(Option<u64>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Identity {
     Number(u32),
@@ -44,6 +64,48 @@ pub enum Share {
     Request { id: u32, format: Format },
     /// Answers the request with the same number. `None` means that there is nothing to paste.
     Content { id: u32, bytes: Option<Vec<u8>> },
+    /// Like an offer, but of at most [`FILE_LIMIT`] files. The sender numbers its lists.
+    Files { list: u32, files: Vec<File> },
+    /// Asks for a part of a file in a list of the receiver, which sends less only at the end of the
+    /// file. The length is between 1 and [`CONTENT_LIMIT`].
+    Read {
+        id: u32,
+        list: u32,
+        index: u32,
+        position: u64,
+        length: u32,
+    },
+}
+
+/// Whether a path stays below the directory where somebody pastes, and names no device.
+pub fn is_safe_path(path: &str) -> bool {
+    // The longest path that the protocol can carry.
+    path.encode_utf16().count() < 260 && path.split('\\').all(is_safe_name)
+}
+
+fn is_safe_name(name: &str) -> bool {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let is_forbidden =
+        |character: char| character.is_control() || r#"<>:"/\|?*"#.contains(character);
+    // Windows ignores what follows the first dot, and spaces before it.
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let is_port = |prefix: &str| {
+        stem.get(..3)
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            && matches!(
+                stem[3..].chars().collect::<Vec<_>>()[..],
+                ['0'..='9' | '¹' | '²' | '³']
+            )
+    };
+    // Windows also drops dots and spaces at the end, which covers `.` and `..`.
+    !name.is_empty()
+        && !name.ends_with(['.', ' '])
+        && !name.contains(is_forbidden)
+        && !DEVICES
+            .iter()
+            .any(|device| stem.eq_ignore_ascii_case(device))
+        && !is_port("COM")
+        && !is_port("LPT")
 }
 
 /// Returns the content without anything behind its end, or `None` if programs could misread it.
@@ -135,6 +197,48 @@ mod tests {
         assert_eq!(text(&[65, 0, 0, 1]), [65, 0, 0, 1, 0, 0]);
         assert_eq!(checked(Format::Html, b"a\0b".to_vec()).unwrap(), b"a\0");
         assert_eq!(checked(Format::RichText, Vec::new()).unwrap(), b"\0");
+    }
+
+    #[test]
+    fn paths_that_leave_the_directory_are_refused() {
+        for path in [
+            "a",
+            ".gitignore",
+            "a b\\perché 😀.txt",
+            "console.log",
+            "COM10",
+            "com",
+        ] {
+            assert!(is_safe_path(path), "{path}");
+        }
+        for path in [
+            "",
+            ".",
+            "..",
+            "..\\a",
+            "a\\..\\b",
+            "\\a",
+            "a\\",
+            "a\\\\b",
+            "C:\\a",
+            "C:a",
+            "a/b",
+            "a\0b",
+            "a:stream",
+            "a.",
+            "a ",
+            "a\\.. \\b",
+            "nul",
+            "NUL.txt",
+            "a\\Con .txt",
+            "com1",
+            "LPT¹.x",
+            "conin$",
+        ] {
+            assert!(!is_safe_path(path), "{path}");
+        }
+        assert!(is_safe_path(&"a".repeat(259)));
+        assert!(!is_safe_path(&"a".repeat(260)));
     }
 
     #[test]
