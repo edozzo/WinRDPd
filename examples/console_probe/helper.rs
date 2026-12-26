@@ -12,7 +12,8 @@ use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetUserObjectInformationW, HDESK,
     OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
-use windows::core::HRESULT;
+use windows::Win32::UI::WindowsAndMessaging::{MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
+use windows::core::{HRESULT, HSTRING, w};
 
 use crate::capture::{Duplicator, Frame};
 use crate::input::{Action, Held, send};
@@ -132,7 +133,7 @@ fn is_blank(frame: &Frame) -> bool {
 }
 
 /// Besides `only DESKTOP`, which skips the rest on any other desktop: `shot NAME`,
-/// `key SCANCODE`, `text CHARACTERS` or `click X Y`.
+/// `key SCANCODE`, `text CHARACTERS` `click X Y` or `message TEXT`.
 fn obey(command: &str, frame: Option<&Frame>) -> Option<()> {
     let (name, argument) = command.split_once(' ')?;
     match name {
@@ -166,8 +167,33 @@ fn obey(command: &str, frame: Option<&Frame>) -> Option<()> {
             press(Held::Left);
             Some(())
         }
+        "message" => {
+            show(argument.to_owned());
+            Some(())
+        }
         _ => None,
     }
+}
+
+/// Shows a message on the current desktop until someone closes it.
+fn show(text: String) {
+    std::thread::spawn(move || {
+        let shown = input_desktop().and_then(|(desktop, _)| {
+            // SAFETY: the handle is open and stays open, and this new thread has no windows.
+            unsafe { SetThreadDesktop(desktop) }
+        });
+        if shown.is_ok() {
+            // SAFETY: the strings outlive the call, which returns when the message is closed.
+            unsafe {
+                MessageBoxW(
+                    None,
+                    &HSTRING::from(text),
+                    w!("WinRDPd"),
+                    MB_TOPMOST | MB_SETFOREGROUND,
+                )
+            };
+        }
+    });
 }
 
 fn press(held: Held) {

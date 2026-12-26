@@ -121,7 +121,16 @@ Today the server shares only the desktop of the user who starts it. The goal is 
 - After a lock it followed the change to the `Winlogon` desktop and captured the lock screen at full size. The first attempt failed with "the keyed mutex was abandoned", and the next one worked.
 - The lock screen asks for Ctrl+Alt+Del. A key sent with `SendInput` did not get past it. Windows accepts that combination from software only through `SendSAS`, and from a service only if the policy `SoftwareSASGeneration` allows it. On the test machine it already does.
 
-Still open: sending Ctrl+Alt+Del from the service, typing on the login screen, a login by another user, and the change of console session that follows. NLA needs a way to hand the received credentials to the login screen. A credential provider is the documented one.
+Second run, with a temporary unprivileged account:
+
+- `SendSAS`, called by the service, opened the password page.
+- "Switch user" made Windows create session 2 on the console. The session of the first user stayed, disconnected, and its programs kept running. The service started a helper in the new session within half a second.
+- The helper selected the test account and typed its password. The desktop of that user appeared, and was captured, on the `Default` desktop of session 2.
+- After its logoff Windows created session 3 with the login screen, and the service followed again.
+
+TermService stayed stopped throughout. The account and its profile were removed.
+
+**So the answer is yes, for one visible user at a time.** [ADR 0003](adr/0003-console-service.md) proposes the design. Not covered: several runs, a restart of the computer, a login when no user is logged in at all, domain accounts, other Windows versions.
 
 ## Research
 
