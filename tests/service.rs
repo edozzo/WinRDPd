@@ -214,6 +214,68 @@ async fn text_is_copied_in_both_directions() {
     assert_eq!(String::from_utf16(&units).unwrap(), format!("{TEXT}\0"));
 }
 
+/// Pastes into a program that starts empty, then copies what it made of the content.
+async fn paste_and_copy(program: &str, format: ClipboardFormat, content: Vec<u8>) -> Vec<u8> {
+    let mut client = log_in().await;
+    watch(&mut client, LOGIN).await;
+    run_dialog(&mut client, program).await;
+    // Enter.
+    press(&mut client, &[(0x1C, NO_FLAGS)]).await;
+    watch(&mut client, Duration::from_secs(6)).await;
+    client.copy(vec![(format.clone(), content)]).await;
+    watch(&mut client, PAUSE).await;
+    press(&mut client, &[CONTROL, (0x2F, NO_FLAGS)]).await;
+    watch(&mut client, 2 * PAUSE).await;
+    press(&mut client, &[CONTROL, (0x1E, NO_FLAGS)]).await;
+    watch(&mut client, PAUSE).await;
+    client.clipboard.lock().unwrap().offered.clear();
+    press(&mut client, &[CONTROL, (0x2E, NO_FLAGS)]).await;
+    let copied = timeout(Duration::from_secs(10), client.paste(format)).await;
+    // Closing the window would ask whether to save.
+    let user = format!("username eq {}", std::env::var("WINRDPD_USER").unwrap());
+    let ended = Command::new("taskkill")
+        .args(["/f", "/im", program, "/fi", &user])
+        .status();
+    assert!(ended.unwrap().success());
+    copied.expect("nothing was copied").expect("no content")
+}
+
+#[tokio::test]
+#[ignore = "needs the installed service and opens Paint"]
+async fn images_are_copied_in_both_directions() {
+    const SIDE: i32 = 16;
+    const COLOR: [u8; 3] = [10, 200, 60];
+    let mut image = 40_u32.to_le_bytes().to_vec();
+    image.extend(SIDE.to_le_bytes());
+    image.extend(SIDE.to_le_bytes());
+    // One plane, 24 bits per pixel, no compression.
+    image.extend([1, 0, 24, 0]);
+    image.resize(40, 0);
+    image.extend(COLOR.repeat((SIDE * SIDE) as usize));
+    let format = ClipboardFormat::new(ClipboardFormatId::CF_DIB);
+    let copied = paste_and_copy("mspaint.exe", format, image).await;
+    let number = |at: usize| i32::from_le_bytes(copied[at..at + 4].try_into().unwrap());
+    let bits = copied[14];
+    println!("{} × {} with {bits} bits", number(4), number(8));
+    assert_eq!((number(4), number(8).abs()), (SIDE, SIDE));
+    // Rows of 16 pixels need no padding.
+    let last = &copied[copied.len() - usize::from(bits / 8)..];
+    assert_eq!(last[..3], COLOR);
+}
+
+#[tokio::test]
+#[ignore = "needs the installed service and opens WordPad"]
+async fn rich_text_is_copied_in_both_directions() {
+    let format = ClipboardFormat::new(ClipboardFormatId::new(0xC100))
+        .with_name(ClipboardFormatName::new_static("Rich Text Format"));
+    let text = br"{\rtf1\ansi plain {\b winrdpd}}".to_vec();
+    let copied = paste_and_copy("wordpad.exe", format, text).await;
+    let copied = String::from_utf8_lossy(&copied);
+    println!("{copied}");
+    let bold = copied.find(r"\b").expect("nothing is bold");
+    assert!(copied[bold..].contains("winrdpd"));
+}
+
 #[tokio::test]
 #[ignore = "needs the installed service and opens an Explorer window"]
 async fn files_are_copied_in_both_directions() {
