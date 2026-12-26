@@ -210,7 +210,7 @@ pub struct Changes {
 
 pub struct Duplicator {
     outputs: Vec<Output>,
-    /// Whether the only output shows everything there is to see.
+    /// Whether the images of the only output show everything there is to see, as it is seen.
     is_only: bool,
     pointers: RefCell<Pointers>,
 }
@@ -246,9 +246,8 @@ impl Duplicator {
         if outputs.is_empty() {
             return Err(DXGI_ERROR_NOT_FOUND.into());
         }
-        if is_only && outputs.iter().any(Output::is_rotated) {
-            return Err(DXGI_ERROR_UNSUPPORTED.into());
-        }
+        // GDI turns the picture, which the images of the output are not.
+        let is_only = is_only && !outputs.iter().any(Output::is_rotated);
         let pointers = RefCell::new(Pointers::new(outputs.len()));
         Ok(Self {
             outputs,

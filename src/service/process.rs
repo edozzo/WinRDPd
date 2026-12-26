@@ -1,7 +1,9 @@
 //! Starts the other processes of the service, with the rights and the session each one needs.
 
 use std::ffi::c_void;
+use std::io::pipe;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree,
@@ -61,9 +63,21 @@ impl Child {
         start(token, "session", "winsta0\\default", input, output)
     }
 
+    /// Locks the desktop of the user and ends.
+    pub fn start_lock(user: &Account) -> Result<Self> {
+        // It neither reads nor writes.
+        let (input, output) = pipe()?;
+        let desktop = "winsta0\\default";
+        start(user.token(), "lock", desktop, input.into(), output.into())
+    }
+
     pub fn is_running(&self) -> bool {
+        !self.has_ended_within(Duration::ZERO)
+    }
+
+    pub fn has_ended_within(&self, time: Duration) -> bool {
         // SAFETY: the handle is open.
-        unsafe { WaitForSingleObject(raw(&self.process), 0) == WAIT_TIMEOUT }
+        unsafe { WaitForSingleObject(raw(&self.process), time.as_millis() as u32) != WAIT_TIMEOUT }
     }
 
     /// Moves a handle into the process and returns its value there.

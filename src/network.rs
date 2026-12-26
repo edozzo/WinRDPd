@@ -8,6 +8,7 @@
 
 use std::error::Error;
 use std::fs::File;
+use std::io;
 use std::net::SocketAddr;
 use std::os::windows::io::{FromRawHandle as _, RawHandle};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as sync_mpsc};
@@ -35,7 +36,10 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
     let output = Arc::new(Mutex::new(output));
     set_sink({
         let output = Arc::clone(&output);
-        move |message| tell_service(&output, &FromNetwork::Log(ipc::shortened(message)))
+        move |message| {
+            // Without the service this process is about to end.
+            let _ = tell_service(&output, &FromNetwork::Log(ipc::shortened(message)));
+        }
     });
     let ToNetwork::Settings {
         certificate,
@@ -120,7 +124,8 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
     let mut attention = SecureAttention::default();
     let control = Control::new(move |actions| {
         if attention.pressed(actions) {
-            tell_service(&output, &FromNetwork::SecureAttention);
+            // As above.
+            let _ = tell_service(&output, &FromNetwork::SecureAttention);
         }
         for actions in actions.chunks(ACTIONS_PER_MESSAGE) {
             console.tell(&ToConsole::Input(actions.to_vec()));
@@ -151,7 +156,7 @@ impl Accounts for ServiceAccounts {
         let mut state = self.answers.lock().await;
         let (last, answers) = &mut *state;
         *last = last.wrapping_add(1);
-        tell_service(
+        let asked = tell_service(
             &self.output,
             &FromNetwork::LogIn {
                 login: *last,
@@ -160,6 +165,10 @@ impl Accounts for ServiceAccounts {
                 password: credentials.password.clone(),
             },
         );
+        // Nobody answers what was never sent, for example because the password is too long.
+        if asked.is_err() {
+            return false;
+        }
         // An earlier login may have been given up before its answer came.
         while let Some((login, admitted)) = answers.recv().await {
             if login == *last {
@@ -170,7 +179,8 @@ impl Accounts for ServiceAccounts {
     }
 
     fn left(&self) {
-        tell_service(&self.output, &FromNetwork::Left);
+        // Without the service this process is about to end.
+        let _ = tell_service(&self.output, &FromNetwork::Left);
     }
 }
 
@@ -182,10 +192,9 @@ unsafe fn adopt(handle: u64) -> File {
     unsafe { File::from_raw_handle(handle as usize as RawHandle) }
 }
 
-fn tell_service(output: &Mutex<File>, message: &FromNetwork) {
+fn tell_service(output: &Mutex<File>, message: &FromNetwork) -> io::Result<()> {
     let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
-    // Without the service this process is about to end.
-    let _ = ipc::send(&mut *output, message);
+    ipc::send(&mut *output, message)
 }
 
 /// Admits everybody who logged in. Unlike the program that a user starts, the service must work
@@ -330,25 +339,28 @@ impl Session {
         drop(pipe);
         // What the client still expects from the process before.
         clipboard.desktop_ended();
-        clipboard.desktop_started();
-        sound.desktop_started();
-        let (session, clipboard, sound) = (self.clone(), clipboard.clone(), sound.clone());
-        // Ends with its process.
-        thread::spawn(move || {
-            while let Ok(message) = ipc::receive(&mut messages) {
-                match message {
-                    FromSession::Share(message) => clipboard.receive(message),
-                    FromSession::Sound(samples) => sound.receive(samples),
-                    FromSession::Log(line) => log(&format!("session: {line}")),
+        // Ends with its process. Must read before anything is sent below: the process sends its
+        // own clipboard first, and both sides would wait forever if neither read.
+        thread::spawn({
+            let (session, clipboard, sound) = (self.clone(), clipboard.clone(), sound.clone());
+            move || {
+                while let Ok(message) = ipc::receive(&mut messages) {
+                    match message {
+                        FromSession::Share(message) => clipboard.receive(message),
+                        FromSession::Sound(samples) => sound.receive(samples),
+                        FromSession::Log(line) => log(&format!("session: {line}")),
+                    }
+                }
+                let mut pipe = session.pipe();
+                if pipe.number == number {
+                    pipe.input = None;
+                    drop(pipe);
+                    clipboard.desktop_ended();
                 }
             }
-            let mut pipe = session.pipe();
-            if pipe.number == number {
-                pipe.input = None;
-                drop(pipe);
-                clipboard.desktop_ended();
-            }
         });
+        clipboard.desktop_started();
+        sound.desktop_started();
     }
 
     /// Returns whether there is a process that gets the message.
@@ -399,6 +411,7 @@ mod tests {
 
     use super::*;
     use crate::capture::Frame;
+    use crate::share::Share;
 
     fn color(updates: &mut mpsc::Receiver<Update>) -> Vec<u8> {
         match updates.blocking_recv() {
@@ -488,6 +501,66 @@ mod tests {
             let expected = ToConsole::Fit(1024, 768);
             assert_eq!(ipc::receive::<ToConsole>(&mut input).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn both_sides_can_start_with_long_lists_of_files() {
+        // Far more than a pipe holds.
+        let long_list = || Share::Files {
+            list: 1,
+            files: vec![
+                crate::share::File {
+                    path: "a".repeat(200),
+                    kind: crate::share::Kind::Directory,
+                    modified: 0,
+                };
+                1000
+            ],
+        };
+        let session = Session::default();
+        let clipboard = Clipboard::new({
+            let session = session.clone();
+            move |message| session.tell(&ToSession::Share(message))
+        });
+        clipboard.copy_for_test(long_list());
+        let (messages, output) = pipe().unwrap();
+        let (orders, input) = pipe().unwrap();
+        let (done, finished) = sync_mpsc::channel();
+        thread::spawn(move || {
+            let mut output = File::from(OwnedHandle::from(output));
+            let mut orders = File::from(OwnedHandle::from(orders));
+            ipc::send(&mut output, &FromSession::Share(long_list())).unwrap();
+            let _ = done.send(ipc::receive::<ToSession>(&mut orders).unwrap());
+        });
+        thread::spawn(move || {
+            session.attach(
+                OwnedHandle::from(messages).into(),
+                OwnedHandle::from(input).into(),
+                &clipboard,
+                &Sound::new(|_| {}),
+            );
+        });
+        let received = finished.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(received, Ok(ToSession::Share(long_list())));
+    }
+
+    #[tokio::test]
+    async fn credentials_that_are_too_long_are_refused_at_once() {
+        let (_service, output) = pipe().unwrap();
+        // Stays open, so only the refusal to send can end the wait.
+        let (_answer, answers) = mpsc::channel(1);
+        let accounts = ServiceAccounts {
+            output: Arc::new(Mutex::new(OwnedHandle::from(output).into())),
+            answers: AsyncMutex::new((0, answers)),
+        };
+        let credentials = Credentials {
+            username: "user".to_owned(),
+            password: "p".repeat(10_000),
+            domain: None,
+        };
+        let answer = accounts.admit(&credentials);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answer).await;
+        assert_eq!(answer, Ok(false));
     }
 
     #[test]

@@ -54,6 +54,9 @@ pub enum Action {
     HorizontalWheel(i32),
 }
 
+/// More than anybody types or moves while the login form is busy.
+const DIVERTED_LIMIT: usize = 1024;
+
 type Output = Box<dyn FnMut(&[Action]) + Send>;
 type Size = (NonZeroU16, NonZeroU16);
 
@@ -67,7 +70,7 @@ struct State {
     held: BTreeSet<Held>,
     output: Output,
     /// Takes the input instead of the output, also after its receiver is gone.
-    diverted: Option<mpsc::UnboundedSender<Action>>,
+    diverted: Option<mpsc::Sender<Action>>,
 }
 
 /// Input passes until this is dropped or the permission ends.
@@ -86,9 +89,10 @@ impl Control {
         })))
     }
 
-    /// Sends all input to the receiver, and none to the output, until it is restored.
-    pub fn divert(&self) -> mpsc::UnboundedReceiver<Action> {
-        let (sender, receiver) = mpsc::unbounded_channel();
+    /// Sends all input to the receiver, and none to the output, until it is restored. Input that
+    /// nobody takes in time is dropped, because it may come from a stranger.
+    pub fn divert(&self) -> mpsc::Receiver<Action> {
+        let (sender, receiver) = mpsc::channel(DIVERTED_LIMIT);
         self.state().diverted = Some(sender);
         receiver
     }
@@ -133,7 +137,7 @@ impl State {
     fn put(&mut self, actions: &[Action]) {
         if let Some(diverted) = &self.diverted {
             for action in actions {
-                let _ = diverted.send(*action);
+                let _ = diverted.try_send(*action);
             }
         } else {
             (self.output)(actions);
@@ -420,6 +424,18 @@ mod tests {
             lab.take(),
             [Action::Down(A), Action::Down(A), Action::Up(A)]
         );
+    }
+
+    #[tokio::test]
+    async fn diverted_input_is_bounded_and_never_reaches_the_output() {
+        let mut lab = Lab::new();
+        let mut diverted = lab.control.divert();
+        for _ in 0..2 * DIVERTED_LIMIT {
+            lab.key(true);
+        }
+        assert_eq!(diverted.len(), DIVERTED_LIMIT);
+        assert_eq!(diverted.recv().await, Some(Action::Down(A)));
+        assert_eq!(lab.take(), []);
     }
 
     #[tokio::test]

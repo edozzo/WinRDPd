@@ -9,6 +9,7 @@ pub mod install;
 mod offer;
 mod process;
 mod registration;
+mod relock;
 mod security;
 mod sessions;
 
@@ -17,7 +18,7 @@ use std::fs::File;
 use std::io::pipe;
 use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,7 @@ use crate::log::log;
 use crate::server::Identity;
 use offer::{Offer, Progress};
 use process::Child;
+use relock::Relock;
 use sessions::Access;
 
 /// Whether clients must prove who they are before they see anything.
@@ -119,20 +121,29 @@ fn supervise() -> Result<(), Box<dyn Error>> {
         _ => Mode::Nla,
     };
     let directory = files::own_directory()?;
+    let mut relock = Relock::default();
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = supervise_once(&files::read_identity(&directory)?, mode) {
+        if let Err(error) = supervise_once(&files::read_identity(&directory)?, mode, &mut relock) {
             log(&format!("restarting the network process: {error}"));
         }
+        // The end of the network process ends the connection too.
+        relock.left();
+        relock.advance();
         let failed = Instant::now();
         while !STOP.load(Ordering::Relaxed) && failed.elapsed() < RESTART_DELAY {
             thread::sleep(POLL);
+            relock.advance();
         }
     }
     Ok(())
 }
 
 /// Runs one network process, and one process of each other kind in the session that owns the console.
-fn supervise_once(identity: &Identity, mode: Mode) -> Result<(), Box<dyn Error>> {
+fn supervise_once(
+    identity: &Identity,
+    mode: Mode,
+    relock: &mut Relock,
+) -> Result<(), Box<dyn Error>> {
     let mut network = Network::start(identity, mode)?;
     let mut viewer: Option<Sid> = None;
     let mut console = Follower::new("console helper");
@@ -152,7 +163,8 @@ fn supervise_once(identity: &Identity, mode: Mode) -> Result<(), Box<dyn Error>>
                     log("another user is at the console");
                     viewer = None;
                     entry = None;
-                    ipc::send(&mut network.input, &ToNetwork::End)?;
+                    relock.left();
+                    network.tell(ToNetwork::End)?;
                     (None, false)
                 }
                 Err(error) => {
@@ -183,6 +195,7 @@ fn supervise_once(identity: &Identity, mode: Mode) -> Result<(), Box<dyn Error>>
                 }
             }
         }
+        relock.advance();
         match network.messages.recv_timeout(POLL) {
             Ok(FromNetwork::LogIn {
                 login,
@@ -200,15 +213,19 @@ fn supervise_once(identity: &Identity, mode: Mode) -> Result<(), Box<dyn Error>>
                 }
                 entry = result.ok();
                 viewer = entry.as_ref().map(|entry| entry.user.clone());
+                if let Some(entry) = &entry {
+                    relock.arrived(&entry.user, entry.was_open);
+                }
                 console.failure = None;
                 user_process.failure = None;
                 let answer = ToNetwork::Answer {
                     login,
                     admitted: viewer.is_some(),
                 };
-                ipc::send(&mut network.input, &answer)?;
+                network.tell(answer)?;
             }
             Ok(FromNetwork::Left) => {
+                relock.left();
                 viewer = None;
                 entry = None;
             }
@@ -234,6 +251,8 @@ fn press_secure_attention() {
 struct Entry {
     user: Sid,
     offer: Offer,
+    /// Whether the console showed the desktop of the user before the login.
+    was_open: bool,
 }
 
 impl Entry {
@@ -250,8 +269,13 @@ impl Entry {
             username,
             password: credentials.password.clone(),
         })?;
+        let was_open = sessions::is_open_to(&user);
         sessions::show(&user)?;
-        Ok(Self { user, offer })
+        Ok(Self {
+            user,
+            offer,
+            was_open,
+        })
     }
 
     /// Passes the lock or login screen. Returns whether there is more to do.
@@ -328,7 +352,8 @@ impl Follower {
 
 struct Network {
     child: Child,
-    input: File,
+    /// Written by a thread of its own.
+    input: SyncSender<ToNetwork>,
     /// Everything here may be hostile.
     messages: Receiver<FromNetwork>,
 }
@@ -338,15 +363,19 @@ impl Network {
         let (child_input, input) = pipe()?;
         let (output, child_output) = pipe()?;
         let child = Child::start_network(child_input.into(), child_output.into())?;
-        let mut input = File::from(OwnedHandle::from(input));
-        ipc::send(
-            &mut input,
-            &ToNetwork::Settings {
-                certificate: identity.certificate.clone(),
-                key: identity.key.clone(),
-                with_nla: mode == Mode::Nla,
-            },
-        )?;
+        let mut pipe = File::from(OwnedHandle::from(input));
+        let (input, waiting) = sync_channel(16);
+        // Ends with the process.
+        thread::spawn(move || {
+            while let Ok(message) = waiting.recv()
+                && ipc::send(&mut pipe, &message).is_ok()
+            {}
+        });
+        input.try_send(ToNetwork::Settings {
+            certificate: identity.certificate.clone(),
+            key: identity.key.clone(),
+            with_nla: mode == Mode::Nla,
+        })?;
         // Bounded, so that the process waits instead of filling memory.
         let (sender, messages) = sync_channel(16);
         // Ends with the process, or when it sends nonsense.
@@ -361,6 +390,14 @@ impl Network {
             input,
             messages,
         })
+    }
+
+    /// Never waits. A process that does not read must not keep the service from its other work,
+    /// above all from closing the view when another user comes.
+    fn tell(&self, message: ToNetwork) -> Result<(), Box<dyn Error>> {
+        self.input
+            .try_send(message)
+            .map_err(|_| "it does not read its messages".into())
     }
 
     fn start_console(&mut self, session: u32) -> Result<Child, Box<dyn Error>> {
@@ -389,7 +426,7 @@ impl Network {
         let process = start(input.into(), output.into())?;
         let read = self.child.give(read.into())?;
         let write = self.child.give(write.into())?;
-        ipc::send(&mut self.input, &message(read, write))?;
+        self.tell(message(read, write))?;
         Ok(process)
     }
 }

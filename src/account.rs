@@ -106,6 +106,12 @@ impl Account {
 pub struct Sid(Vec<u8>);
 
 impl Sid {
+    #[cfg(test)]
+    #[allow(dead_code, reason = "not every program that shares this file needs it")]
+    pub fn for_test(number: u8) -> Self {
+        Self(vec![number])
+    }
+
     #[allow(dead_code, reason = "tests of the synthetic server look inside")]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0

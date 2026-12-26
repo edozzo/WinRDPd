@@ -148,6 +148,7 @@ pub trait Accounts: Send + Sync {
 /// Remembers for the attempt limit whether the current client was admitted.
 struct Validator {
     accounts: Arc<dyn Accounts>,
+    tried: Arc<AtomicBool>,
     admitted: Arc<AtomicBool>,
 }
 
@@ -157,6 +158,8 @@ impl CredentialValidator for Validator {
         &self,
         credentials: &Credentials,
     ) -> Result<CredentialDecision, CredentialValidationError> {
+        // First, because a timeout may cancel this function before the answer.
+        self.tried.store(true, Ordering::Relaxed);
         let admitted = self.accounts.admit(credentials).await;
         self.admitted.store(admitted, Ordering::Relaxed);
         // The client must not learn whether the password or the authorization failed.
@@ -226,6 +229,7 @@ where
     // The handle exists only once the server that owns the display is built.
     let disconnect = Arc::new(OnceLock::new());
     let resized = Resized::default();
+    let tried = Arc::new(AtomicBool::new(false));
     let admitted = Arc::new(AtomicBool::new(false));
     let resize = screen.resize.clone();
     let clipboard = screen.clipboard.clone();
@@ -277,7 +281,7 @@ where
             peer,
             resized,
             attempts: Attempts::default(),
-            tried: false,
+            tried: Arc::clone(&tried),
             admitted: Arc::clone(&admitted),
             accounts: match &login {
                 Login::Password(_) => None,
@@ -298,7 +302,11 @@ where
         })),
         Login::Windows(accounts) => {
             rdp.set_credssp_backend(CredsspBackend::Windows);
-            rdp.set_credential_validator(Some(Arc::new(Validator { accounts, admitted })));
+            rdp.set_credential_validator(Some(Arc::new(Validator {
+                accounts,
+                tried,
+                admitted,
+            })));
         }
         Login::Form(_) => {
             let gate = gate.ok_or("no login form")?;
@@ -313,8 +321,8 @@ struct Connections {
     peer: watch::Sender<Option<SocketAddr>>,
     resized: Resized,
     attempts: Attempts,
-    /// Whether the current client sent credentials.
-    tried: bool,
+    /// Whether the current client sent credentials. Also set by the [`Validator`].
+    tried: Arc<AtomicBool>,
     /// Set by the [`Validator`], or here if the password alone decides.
     admitted: Arc<AtomicBool>,
     accounts: Option<Arc<dyn Accounts>>,
@@ -333,7 +341,7 @@ impl ConnectionHandler for Connections {
             gate.reset();
         }
         self.peer.send_replace(Some(peer));
-        self.tried = false;
+        self.tried.store(false, Ordering::Relaxed);
         self.admitted.store(false, Ordering::Relaxed);
         true
     }
@@ -347,7 +355,7 @@ impl ConnectionHandler for Connections {
     }
 
     fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
-        self.tried = true;
+        self.tried.store(true, Ordering::Relaxed);
         if self.accounts.is_none() {
             self.admitted.store(success, Ordering::Relaxed);
         }
@@ -388,7 +396,7 @@ impl ConnectionHandler for Connections {
             }
         } else if self.admitted.load(Ordering::Relaxed) {
             self.attempts.succeeded(peer.ip());
-        } else if self.tried {
+        } else if self.tried.load(Ordering::Relaxed) {
             self.attempts.failed(peer.ip(), Instant::now());
         }
         // Clients that close their window often end with a reset, so an error is not a fault.

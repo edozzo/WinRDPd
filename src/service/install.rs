@@ -3,11 +3,12 @@
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE};
+use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
     ENUM_SERVICE_TYPE, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
@@ -33,39 +34,119 @@ pub fn install(mode: Mode) -> std::result::Result<(), Box<dyn Error>> {
     let library = directory.join(LIBRARY);
     let manager = Handle::manager()?;
     let existing = manager.service()?;
-    if let Some(service) = &existing {
-        service.stop()?;
-    }
     fs::create_dir_all(&directory)?;
     let source = std::env::current_exe()?;
     // The installed program can also repair its own service.
-    if source != executable {
-        retry(|| fs::copy(&source, &executable))?;
-        // A login screen may still use the old library. A file in use can only be renamed.
-        let old = library.with_extension("old");
-        if library.exists() && fs::remove_file(&library).is_err() {
-            let _ = fs::remove_file(&old);
-            fs::rename(&library, &old)?;
-        }
-        fs::copy(source.with_file_name(LIBRARY), &library)?;
+    let is_update = !is_same_file(&source, &executable);
+    let (new_executable, new_library) = (staged(&executable), staged(&library));
+    if is_update {
+        // Everything that can go wrong early does so while the old service still runs.
+        fs::copy(&source, &new_executable)?;
+        fs::copy(source.with_file_name(LIBRARY), &new_library)
+            .map_err(|error| format!("cannot copy {LIBRARY}: {error}"))?;
     }
-    files::ensure_identity(&directory)?;
-    registration::add(&library)?;
-    let service = match existing {
-        Some(service) => {
-            service.set_command(&command(&executable, mode))?;
-            service
+    if let Some(service) = &existing {
+        service.stop()?;
+    }
+    let result = (|| {
+        if is_update {
+            replace(&new_executable, &executable)?;
+            replace(&new_library, &library)?;
         }
+        files::ensure_identity(&directory)?;
+        registration::add(&library)?;
+        if let Some(service) = &existing {
+            service.set_command(&command(&executable, mode))?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // The way in may be this very service, so it should not stay stopped.
+        if let Some(service) = &existing {
+            let _ = service.start();
+        }
+        return result;
+    }
+    let service = match existing {
+        Some(service) => service,
         None => manager.create(&command(&executable, mode))?,
     };
-    // SAFETY: the handle is open.
-    unsafe { StartServiceW(service.0, None) }?;
-    service.wait_for(SERVICE_RUNNING)?;
-    Ok(())
+    service.start()?;
+    service.wait_for(SERVICE_RUNNING)
 }
 
-/// Removes the service and everything it stored.
-pub fn uninstall() -> std::result::Result<(), Box<dyn Error>> {
+/// Whether Windows lets a service press Ctrl+Alt+Del, which some lock screens ask for.
+pub fn can_press_secure_attention() -> bool {
+    registration::secure_attention_policy() & 1 != 0
+}
+
+fn is_same_file(one: &Path, other: &Path) -> bool {
+    // Compares what the paths lead to, because the same path can be written in many ways.
+    matches!((fs::canonicalize(one), fs::canonicalize(other)), (Ok(one), Ok(other)) if one == other)
+}
+
+fn staged(path: &Path) -> PathBuf {
+    path.with_extension("new")
+}
+
+/// Puts a new file in the place of one that may be in use.
+fn replace(new: &Path, path: &Path) -> io::Result<()> {
+    let old = set_aside(path)?;
+    fs::rename(new, path).inspect_err(|_| {
+        // Better the old one than none.
+        if let Some(old) = &old {
+            let _ = fs::rename(old, path);
+        }
+    })
+}
+
+/// Renames a file, because one in use cannot be deleted. Returns the new name if there was one.
+fn set_aside(path: &Path) -> io::Result<Option<PathBuf>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    // Earlier ones may still be in use too.
+    let old = (0..100)
+        .map(|number| path.with_extension(format!("old{number}")))
+        .find(|old| !old.exists() || fs::remove_file(old).is_ok())
+        .ok_or_else(|| io::Error::other("too many old files are in use"))?;
+    fs::rename(path, &old)?;
+    Ok(Some(old))
+}
+
+/// Deletes a directory. Returns false if files in use stay until the next restart.
+fn remove(directory: &Path) -> io::Result<bool> {
+    let mut is_gone = true;
+    // Listed first, because files get new names below.
+    for entry in fs::read_dir(directory)?.collect::<io::Result<Vec<_>>>()? {
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            is_gone &= remove(&path)?;
+        } else if fs::remove_file(&path).is_err() {
+            // Under another name, so that the restart does not delete a later installation.
+            if let Some(old) = set_aside(&path)? {
+                remove_at_restart(&old)?;
+            }
+            is_gone = false;
+        }
+    }
+    if is_gone {
+        retry(|| fs::remove_dir(directory))?;
+    } else {
+        // Windows leaves it alone if something new is in it by then.
+        remove_at_restart(directory)?;
+    }
+    Ok(is_gone)
+}
+
+fn remove_at_restart(path: &Path) -> Result<()> {
+    // SAFETY: the path is terminated. No target means deletion.
+    unsafe { MoveFileExW(&HSTRING::from(path), None, MOVEFILE_DELAY_UNTIL_REBOOT) }
+}
+
+/// Removes the service and everything it stored. Returns false if files in use stay until the next
+/// restart.
+pub fn uninstall() -> std::result::Result<bool, Box<dyn Error>> {
     if let Some(service) = Handle::manager()?.service()? {
         service.stop()?;
         // SAFETY: the handle is open.
@@ -73,13 +154,10 @@ pub fn uninstall() -> std::result::Result<(), Box<dyn Error>> {
     }
     registration::remove()?;
     let directory = files::installation()?;
-    if directory.exists() {
-        retry(|| fs::remove_dir_all(&directory))?;
-    }
-    Ok(())
+    Ok(!directory.exists() || remove(&directory)?)
 }
 
-/// The program of a stopped service stays in use for a moment.
+/// A deleted file stays in its directory until the last program closes it.
 fn retry<T>(action: impl Fn() -> io::Result<T>) -> io::Result<T> {
     let start = Instant::now();
     loop {
@@ -166,6 +244,11 @@ impl Handle {
         }
     }
 
+    fn start(&self) -> Result<()> {
+        // SAFETY: the handle is open.
+        unsafe { StartServiceW(self.0, None) }
+    }
+
     fn stop(&self) -> std::result::Result<(), Box<dyn Error>> {
         let mut status = SERVICE_STATUS::default();
         // SAFETY: the handle is open and the out pointer is a live local.
@@ -192,5 +275,57 @@ impl Handle {
             sleep(Duration::from_millis(100));
         }
         Err("the service did not change its state in time".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use super::*;
+
+    const SHARE_DELETE: u32 = 4;
+
+    fn directory(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("winrdpd-{name}-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn files_in_use_are_replaced_again_and_again() {
+        let directory = directory("replace");
+        let path = directory.join("a.dll");
+        let mut users = Vec::new();
+        for content in ["1", "2", "3"] {
+            fs::write(staged(&path), content).unwrap();
+            replace(&staged(&path), &path).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+            // Like a loaded library: it can be renamed, and its name stays taken.
+            let mut options = OpenOptions::new();
+            users.push(options.read(true).share_mode(1 | SHARE_DELETE).open(&path));
+        }
+        // Without a new file the old one stays.
+        assert!(replace(&staged(&path), &path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "3");
+        drop(users);
+        assert!(remove(&directory).unwrap());
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn the_same_file_is_recognized_in_any_spelling() {
+        let directory = directory("spelling");
+        let path = directory.join("Program.exe");
+        fs::write(&path, "").unwrap();
+        let other = PathBuf::from(path.to_str().unwrap().to_uppercase());
+        assert!(is_same_file(&path, &other));
+        assert!(!is_same_file(&path, &directory.join("missing.exe")));
+        assert!(!is_same_file(
+            &directory.join("missing.exe"),
+            &directory.join("missing.exe")
+        ));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

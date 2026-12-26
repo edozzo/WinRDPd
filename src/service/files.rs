@@ -51,16 +51,27 @@ pub fn read_identity(directory: &Path) -> io::Result<Identity> {
 /// Creates the certificate, unless there is one, so that an update changes nothing for clients.
 pub fn ensure_identity(directory: &Path) -> Result<(), Box<dyn Error>> {
     let private = directory.join("private");
-    if private.exists() {
-        // Earlier versions had a password of their own.
-        let _ = fs::remove_file(private.join("password.txt"));
-        read_identity(directory)?;
+    if !private.exists() {
+        create_private_directory(&private)?;
+    }
+    // Earlier versions had a password of their own.
+    let _ = fs::remove_file(private.join("password.txt"));
+    let (certificate, key) = (private.join("certificate.der"), private.join("key.der"));
+    // An installation that was interrupted left at most one of them.
+    if certificate.exists() && key.exists() {
         return Ok(());
     }
     let identity = Identity::new()?;
-    create_private_directory(&private)?;
-    fs::write(private.join("certificate.der"), &identity.certificate)?;
-    fs::write(private.join("key.der"), &identity.key)?;
+    for (path, content) in [(&certificate, &identity.certificate), (&key, &identity.key)] {
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        fs::write(path.with_extension("new"), content)?;
+    }
+    // Only complete files get their names.
+    for path in [&certificate, &key] {
+        fs::rename(path.with_extension("new"), path)?;
+    }
     Ok(())
 }
 
@@ -70,4 +81,31 @@ fn create_private_directory(path: &Path) -> windows::core::Result<()> {
         // SAFETY: the path is terminated, and the attributes are live during the call.
         unsafe { CreateDirectoryW(&HSTRING::from(path), Some(security)) }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_stays_unless_a_part_is_missing() {
+        let name = format!("winrdpd-identity-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        fs::create_dir_all(&directory).unwrap();
+        let read = || {
+            ensure_identity(&directory).unwrap();
+            let identity = read_identity(&directory).unwrap();
+            (identity.certificate, identity.key)
+        };
+        let first = read();
+        assert_eq!(read(), first);
+        for file in ["key.der", "certificate.der"] {
+            let before = read();
+            fs::remove_file(directory.join("private").join(file)).unwrap();
+            let after = read();
+            // Both are new, because they belong together.
+            assert!(after.0 != before.0 && after.1 != before.1);
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
 }

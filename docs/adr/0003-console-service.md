@@ -51,6 +51,8 @@ When a user logs in, the service:
 3. connects the existing session of that user to the console, or disconnects the session of somebody else so that Windows shows a login screen
 4. hands the credentials to the login screen, if it is locked or nobody is logged in
 
+When the client leaves, the service locks the desktop, unless it was open before the login. Otherwise a login from afar would leave the computer open to whoever is in front of it. A program with the rights of the user does this, because Windows accepts it from no other.
+
 If another user takes the console later, the client is disconnected. After five failed logins an address is refused for ten minutes.
 
 With NLA, a credential provider hands the credentials to the login screen. That is the [documented interface](https://learn.microsoft.com/en-us/windows/win32/secauthn/credential-providers-in-windows). It is a DLL that Windows loads into the login screen, so it must stay very small. The service creates a named pipe for it only while a login waits. Only SYSTEM can open the pipe, and only a login screen in the console session gets the credentials. They serve once and expire after 30 seconds. UAC prompts are not affected. Typing the password through `SendInput`, as the experiment did, depends on what is on the screen and is not acceptable for real use.
@@ -74,7 +76,7 @@ With NLA, a credential provider hands the credentials to the login screen. That 
 - A user cannot type the password of another user into the login screen and continue as that user: the client is then disconnected and must log in again.
 - Windows ignores Win+L from `SendInput`. Lock through Ctrl+Alt+Del.
 - Memory that held a password is not wiped in every place.
-- Ctrl+Alt+Del needs the Windows policy `SoftwareSASGeneration`. Where it is not set, the installer must ask before changing it.
+- Ctrl+Alt+Del needs the Windows policy `SoftwareSASGeneration`. Where it does not include services, the installer warns and changes nothing.
 - Whoever is at the physical screen sees everything the client does, but gets no sign that a client is connected. `winrdpd serve` has a window for that, the service has none.
 - Images pass through a pipe uncompressed. Shared memory would be faster, if measurements ever ask for it.
 - Switching to another user hides the desktop of the current one.

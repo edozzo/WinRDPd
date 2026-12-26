@@ -688,6 +688,9 @@ struct OnePassword;
 #[async_trait::async_trait]
 impl Accounts for OnePassword {
     async fn admit(&self, credentials: &Credentials) -> bool {
+        if credentials.password == "slow" {
+            std::future::pending::<()>().await;
+        }
         credentials.username == "anna" && credentials.password == "right"
     }
 
@@ -814,6 +817,30 @@ async fn guessing_in_the_form_blocks_the_address() {
         sleep(Duration::from_millis(500)).await;
         assert!(lab.connect_without_nla("right").await.is_none());
         assert_eq!(lab.captures(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn leaving_before_the_answer_counts_as_a_failure() {
+    with_form(async |lab| {
+        for _ in 0..5 {
+            let mut client = loop {
+                if let Some(client) = lab.connect_without_nla("").await {
+                    break client;
+                }
+                sleep(Duration::from_millis(50)).await;
+            };
+            let _viewing = lab.admit().await;
+            let blank = client.image.data().to_vec();
+            let form = see_change(&mut client, &blank).await;
+            type_line(&mut client, "slow").await;
+            // The form tells that it is waiting.
+            see_change(&mut client, &form).await;
+        }
+        // Time for the server to notice that the last client left.
+        sleep(Duration::from_millis(500)).await;
+        assert!(lab.connect_without_nla("right").await.is_none());
     })
     .await;
 }

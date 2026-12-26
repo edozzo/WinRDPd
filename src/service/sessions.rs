@@ -9,6 +9,7 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::core::{Error, Owned, PWSTR, Result, w};
 
 use crate::account::{Account, Sid};
+use crate::log::log;
 
 const NO_SESSION: u32 = u32::MAX;
 
@@ -51,7 +52,12 @@ pub fn show(user: &Sid) -> Result<()> {
         return Ok(());
     }
     for session in all()? {
-        if session != console && self::owner(session)?.as_ref() == Some(user) {
+        // Sessions that just end, or only listen, may have no owner to ask for.
+        let owner = self::owner(session).unwrap_or_else(|error| {
+            log(&format!("ignoring session {session}: {error}"));
+            None
+        });
+        if session != console && owner.as_ref() == Some(user) {
             // SAFETY: the password is a static string. SYSTEM needs none.
             return unsafe { WTSConnectSessionW(session, console, w!(""), true) };
         }
@@ -62,6 +68,12 @@ pub fn show(user: &Sid) -> Result<()> {
         unsafe { WTSDisconnectSession(None, console, true) }?;
     }
     Ok(())
+}
+
+/// Whether the console shows the desktop of this user right now. Unclear cases count as closed.
+pub fn is_open_to(user: &Sid) -> bool {
+    matches!(open_to(user), Ok(Access::Own(session))
+        if shows_desktop(session, user).unwrap_or(false))
 }
 
 /// Whether the console shows the desktop of this user, and not the lock or login screen.

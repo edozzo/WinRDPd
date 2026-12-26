@@ -74,12 +74,13 @@ impl Gate {
     }
 
     async fn try_credentials(&self, credentials: &Credentials) -> bool {
+        // Counted first, because a client that leaves before the answer cancels this function.
+        self.failures.fetch_add(1, Ordering::Relaxed);
         let admitted = self.accounts.admit(credentials).await;
         log(&format!("login without NLA: success={admitted}"));
         if admitted {
+            self.failures.fetch_sub(1, Ordering::Relaxed);
             self.client().is_admitted = true;
-        } else {
-            self.failures.fetch_add(1, Ordering::Relaxed);
         }
         admitted
     }
@@ -101,6 +102,8 @@ impl Gate {
         let input = self.control.divert();
         tokio::spawn(async move {
             let is_admitted = tokio::select! {
+                // First, so that nobody is logged in for a client that already left.
+                biased;
                 () = updates.closed() => false,
                 result = timeout(LOGIN_TIMEOUT, gate.ask(size, input, &updates)) => {
                     result.unwrap_or(false)
@@ -131,7 +134,7 @@ impl Gate {
     async fn ask(
         &self,
         size: (u32, u32),
-        mut input: mpsc::UnboundedReceiver<Action>,
+        mut input: mpsc::Receiver<Action>,
         updates: &mpsc::Sender<Update>,
     ) -> bool {
         let mut form = {
@@ -163,8 +166,10 @@ impl Gate {
                     Step::Nothing => {}
                     Step::Changed => is_current = false,
                     Step::Submit(credentials) => {
-                        if let Ok(frame) = form.draw() {
-                            let _ = updates.send(Update::Image(frame)).await;
+                        if let Ok(frame) = form.draw()
+                            && updates.send(Update::Image(frame)).await.is_err()
+                        {
+                            return false;
                         }
                         if self.try_credentials(&credentials).await {
                             return true;

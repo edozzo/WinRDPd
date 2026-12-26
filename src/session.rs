@@ -7,10 +7,19 @@ use std::error::Error;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
+use windows::Win32::System::Shutdown::LockWorkStation;
+
 use crate::clipboard;
 use crate::ipc::{self, FromSession, ToSession};
 use crate::log::set_sink;
 use crate::sound::{self, Switch};
+
+/// Locks the desktop. Windows accepts that only from a program of the user.
+#[allow(unsafe_code, reason = "locking is only reachable through FFI")]
+pub fn lock() -> Result<(), Box<dyn Error>> {
+    // SAFETY: the function has no preconditions.
+    Ok(unsafe { LockWorkStation() }?)
+}
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let (mut orders, output) = crate::standard_pipes()?;

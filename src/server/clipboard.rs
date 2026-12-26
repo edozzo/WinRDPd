@@ -18,6 +18,8 @@ use crate::share::{CONTENT_LIMIT, FILE_LIMIT, File, Format, Identity, Kind, Shar
 
 /// More than any program asks for at once. Each answer may be large.
 const REQUEST_LIMIT: usize = 8;
+/// Refused requests that wait for their turn. No honest client comes close.
+const REFUSAL_LIMIT: usize = 1024;
 /// Lists of files that a transfer may still use after somebody copied something else.
 const LIST_LIMIT: usize = 4;
 /// The numbers are private to this server. The client goes by the names.
@@ -55,8 +57,9 @@ struct State {
     desktop_files: Arc<Files>,
     /// What the client still wants to read after the desktop copied something else.
     locks: BTreeMap<u32, Arc<Files>>,
-    /// Requests of the client that wait for the desktop. The client expects answers in order.
-    of_client: VecDeque<u32>,
+    /// Requests of the client that wait for the desktop, or `None` for a refused one that waits for
+    /// its turn. The client expects answers in order.
+    of_client: VecDeque<Option<u32>>,
     last_of_client: u32,
     /// Requests of the client for parts of files, with its own numbers.
     client_reads: BTreeMap<u32, u32>,
@@ -190,8 +193,8 @@ impl Clipboard {
         while let Some((_, stream)) = state.client_reads.pop_first() {
             state.answer_read(stream, None);
         }
-        if let Some(last) = state.of_client.back().copied() {
-            state.answer_client(last, None);
+        while state.of_client.pop_front().is_some() {
+            state.refuse();
         }
     }
 
@@ -222,6 +225,11 @@ impl Clipboard {
         if latest.is_some_and(|latest| latest != nothing) {
             self.tell_desktop(nothing);
         }
+    }
+
+    #[cfg(test)]
+    pub fn copy_for_test(&self, message: Share) {
+        self.state().latest = Some(message);
     }
 
     /// Tells the desktop what the client copied.
@@ -263,17 +271,20 @@ impl State {
         if let Some(stream) = self.client_reads.remove(&id) {
             return self.answer_read(stream, bytes);
         }
-        if !self.of_client.contains(&id) {
+        if !self.of_client.contains(&Some(id)) {
             return;
         }
         while let Some(waiting) = self.of_client.pop_front() {
-            if waiting == id {
+            if waiting == Some(id) {
                 self.send(ClipboardMessage::SendFormatData(match bytes {
                     Some(bytes) => OwnedFormatDataResponse::new_data(bytes),
                     None => OwnedFormatDataResponse::new_error(),
                 }));
-                return;
+                break;
             }
+            self.refuse();
+        }
+        while self.of_client.pop_front_if(|next| next.is_none()).is_some() {
             self.refuse();
         }
     }
@@ -484,12 +495,18 @@ impl CliprdrBackend for Backend {
             .find(|format| number(*format) == request.format);
         let mut state = self.0.state();
         let format = format.filter(|format| state.desktop.contains(format));
-        let Some(format) = format.filter(|_| state.of_client.len() < REQUEST_LIMIT) else {
-            return state.refuse();
+        let waiting = state.of_client.iter().flatten().count();
+        let Some(format) = format.filter(|_| waiting < REQUEST_LIMIT) else {
+            if state.of_client.is_empty() || state.of_client.len() >= REFUSAL_LIMIT {
+                state.refuse();
+            } else {
+                state.of_client.push_back(None);
+            }
+            return;
         };
         state.last_of_client = state.last_of_client.wrapping_add(1);
         let id = state.last_of_client;
-        state.of_client.push_back(id);
+        state.of_client.push_back(Some(id));
         drop(state);
         if !self.0.tell_desktop(Share::Request { id, format }) {
             self.0.state().answer_client(id, None);
@@ -566,5 +583,42 @@ impl CliprdrBackend for Backend {
 
     fn on_unlock(&mut self, lock: LockDataId) {
         self.0.state().locks.remove(&lock.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+
+    #[test]
+    fn refused_requests_wait_for_their_turn() {
+        let mut clipboard = Clipboard::new(|_| true);
+        let mut backend = clipboard.build_cliprdr_backend();
+        let (sender, mut events) = unbounded_channel();
+        clipboard.set_sender(sender);
+        clipboard.receive(Share::Offer(vec![Format::Text]));
+        let request = |format| FormatDataRequest {
+            format: number(format),
+        };
+        backend.on_format_data_request(request(Format::Text));
+        // Not on offer.
+        backend.on_format_data_request(request(Format::Html));
+        assert!(events.try_recv().is_err(), "too early");
+        clipboard.receive(Share::Content {
+            id: 1,
+            bytes: Some(vec![65, 0, 0, 0]),
+        });
+        let mut failures = Vec::new();
+        while let Ok(ServerEvent::Clipboard(ClipboardMessage::SendFormatData(answer))) =
+            events.try_recv()
+        {
+            failures.push(answer.is_error());
+        }
+        assert_eq!(failures, [false, true]);
+        // With nothing before it, the answer comes at once.
+        backend.on_format_data_request(request(Format::Html));
+        assert!(events.try_recv().is_ok());
     }
 }

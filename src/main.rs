@@ -65,9 +65,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "\nTo let other computers in:\nnetsh advfirewall firewall add rule name=WinRDPd dir=in action=allow protocol=TCP localport={}",
                 ADDRESS.port()
             );
+            if !service::install::can_press_secure_attention() {
+                println!(
+                    "\nWARNING: Windows does not let services press Ctrl+Alt+Del on this computer. Logins fail where the lock screen asks for it. The policy \"Disable or enable software Secure Attention Sequence\" (SoftwareSASGeneration) must include services."
+                );
+            }
             Ok(())
         }
-        Some("uninstall") => service::install::uninstall(),
+        Some("uninstall") => {
+            if !service::install::uninstall()? {
+                println!("Some files are still in use. Windows deletes them at the next restart.");
+            }
+            Ok(())
+        }
         // The remaining ones are only for the service manager and the service.
         Some("service") => {
             log_to_file()?;
@@ -85,6 +95,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             log_panics();
             session::run()
         }
+        Some("lock") => session::lock(),
         Some(_) => Err(USAGE.into()),
     }
 }
