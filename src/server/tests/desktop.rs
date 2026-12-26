@@ -63,7 +63,7 @@ fn shift_is_down() -> bool {
 /// Reads while waiting, because the server sends only as fast as the client reads.
 async fn wait_until(client: &mut Client, condition: impl Fn() -> bool) {
     while !condition() {
-        let _ = timeout(Duration::from_millis(20), client.read()).await;
+        let _ = client.read_within(Duration::from_millis(20)).await;
     }
 }
 

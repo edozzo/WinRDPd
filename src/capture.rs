@@ -424,6 +424,7 @@ fn without_padding(rows: &[u8], width: u32, row_pitch: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{self, Action};
 
     #[test]
     fn mapped_len_excludes_padding_after_the_last_row() {
@@ -446,7 +447,7 @@ mod tests {
 
     /// Needs an unlocked desktop, which a build machine may not have. Pixels are not printed.
     #[test]
-    #[ignore = "needs an unlocked interactive desktop"]
+    #[ignore = "needs an unlocked interactive desktop and moves the mouse"]
     fn first_frame_shows_the_whole_display() {
         let (width, height) = display::size().unwrap();
         let mut updates = start();
@@ -462,7 +463,9 @@ mod tests {
                 .any(|pixel| pixel != &frame.pixels[..4]),
             "blank image"
         );
-        // Windows describes the pointer to every new capture.
+        // Windows shows no pointer until somebody moves the mouse, and then describes it to every new
+        // capture.
+        input::send(&[Action::MoveBy(1, 0), Action::MoveBy(-1, 0)]);
         let has_shape = std::iter::from_fn(|| updates.blocking_recv())
             .take(20)
             .any(|update| matches!(update, Update::Pointer(_)));

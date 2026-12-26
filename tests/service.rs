@@ -15,7 +15,9 @@ use ironrdp_cliprdr::pdu::{
     FileDescriptor,
 };
 use ironrdp_connector::DesktopSize;
+use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags};
+use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_tokio::FramedWrite as _;
 use rcgen::KeyPair;
 use tokio::time::timeout;
@@ -377,6 +379,17 @@ async fn desktop_follows_the_size_of_the_client_window() {
     let size = |client: &Client| (client.image.width(), client.image.height());
     // The size that the client connected with.
     assert_eq!(size(&client), (800, 600));
+    // Windows shows no pointer until somebody moves the mouse.
+    let event = FastPathInputEvent::MouseEvent(MousePdu {
+        flags: PointerFlags::MOVE,
+        number_of_wheel_rotation_units: 0,
+        x_position: 300,
+        y_position: 200,
+    });
+    for pdu in ironrdp_session::encode_fastpath_input(&[event]).unwrap() {
+        client.framed.write_all(&pdu).await.unwrap();
+    }
+    watch(&mut client, PAUSE).await;
     assert!(client.pointer.is_some(), "no pointer");
     assert!(client.ask_for_size(1300, 850).await);
     let (image, _) = watch(&mut client, Duration::from_secs(4)).await;
