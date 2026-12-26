@@ -162,6 +162,23 @@ The tests of the login screen, Ctrl+Alt+Del and the resolution from M8 now need 
 
 Still to check: mstsc as a client, domain and Microsoft accounts, expired passwords, a restart of the computer.
 
+### M10. Pointer, resolution, clipboard, sound
+
+On 2026-12-26, with the installed service, TermService stopped, an IronRDP client over loopback and an unprivileged account:
+
+- The client got the shape of the pointer. After a restart Windows shows none until somebody moves the mouse.
+- A client window of 1300 × 850 changed the console to 1280 × 800.
+- Text went through the Run dialog and back.
+- A directory with a file of 3 MB was pasted into Explorer in 1.3 seconds. The client then read the last 2 MB of the file, which Explorer had copied.
+- The client heard 2.00 seconds of a tone of 440 Hz.
+- With `install without-nla`, the login form led to the desktop. Tested before the second hang below, not repeated since.
+
+`tests/service.rs` repeats these. The tests for Ctrl+Alt+Del and for another user at the console passed in the same session.
+
+**The virtual machine hung twice during such tests**, at 12:14 and about 13:35, and needed a hard restart. Both times a test was moving the console to another session. Many other switches went well, and Windows left no dump, so the cause is unknown. It may lie in the display software of the virtual machine.
+
+Not covered: mstsc and FreeRDP for all of this, images and rich text on a real desktop, very large files, several monitors.
+
 ## Research
 
 ### Several sessions at the same time

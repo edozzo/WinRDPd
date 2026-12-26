@@ -35,12 +35,18 @@ cargo run --locked --release -- install
 cargo run --locked --release -- uninstall
 ```
 
-The installer needs `winrdpd.exe` and `winrdpd_login.dll` in the same directory. Windows loads the library into the login screen. The installer adds no firewall rule, but prints the command for one. Unlocking, logging in and Ctrl+Alt+Del need the Windows policy `SoftwareSASGeneration` for services. Many clients send it with Ctrl+Alt+End. The log is `private\log.txt` in the installation directory, readable only by administrators.
+The installer needs `winrdpd.exe` and `winrdpd_login.dll` in the same directory. Windows loads the library into the login screen. The installer adds no firewall rule, but prints the command for one. Unlocking, logging in and Ctrl+Alt+Del need the Windows policy `SoftwareSASGeneration` for services. Many clients send it with Ctrl+Alt+End.
+
+Through the service, the clipboard works in both directions for text, images, HTML, rich text and files. The client hears what the session plays, if the computer has an output device and the Windows Audio service runs. The console changes to the largest resolution that fits the client window, until the client leaves. Only one monitor is shown.
+
+`install without-nla` is for clients that cannot use NLA. They then get a login form of WinRDPd over TLS. **Everybody who can reach the port sees that form**, and can hold the only connection for two minutes.
+
+The log is `private\log.txt` in the installation directory, readable only by administrators.
 
 ```powershell
 # Checks the installed service with an account of your choice.
 $env:WINRDPD_USER = "..."; $env:WINRDPD_PASSWORD = "..."
-cargo test --locked --test service client_sees -- --ignored
+cargo test --locked --test service -- --ignored --test-threads=1 --skip login_form
 ```
 
 ## Run the experiments

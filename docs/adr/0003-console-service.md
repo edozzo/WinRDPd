@@ -1,6 +1,6 @@
 # ADR 0003: Console service with Windows accounts
 
-- Status: the goal and both login modes are accepted by the maintainer. The design is proposed. Steps 1 to 3 of the [order of work](#order-of-work) are implemented.
+- Status: the goal and both login modes are accepted by the maintainer. The design is proposed. All steps of the [order of work](#order-of-work) are implemented.
 - Date: 2026-12-26
 - Extends: [ADR 0001](0001-view-only-shadow-server.md) and [ADR 0002](0002-viewer-control.md)
 
@@ -18,10 +18,12 @@ Milestone [M7](../roadmap.md#m7-can-the-console-be-reached-before-login-and-acro
 
 | | With NLA (default) | Without NLA (option, off by default) |
 | --- | --- | --- |
-| Credentials | Sent by the client before anything is shown | Typed on the Windows login screen |
-| Who sees the login screen | Nobody without a valid account | Everybody who can reach the port |
-| Protection against guessing | Limit per address, before the Windows lockout applies | Only the Windows lockout policy |
-| Work needed | Handing the credentials to the login screen | None beyond the console itself |
+| Credentials | Sent by the client before anything is shown | Typed into a form that the network process draws |
+| Who sees the form | Nobody, there is none | Everybody who can reach the port |
+| Protection against guessing | Limit per address, before the Windows lockout applies | The same, and three tries per connection |
+| Work needed | Handing the credentials to the login screen | The form. The credentials then take the same way |
+
+The first plan was to show the login screen of Windows without NLA. A stranger could then have waited there for somebody else to log in.
 
 The second mode uses TLS. The original RDP encryption is not planned: it is broken by design, and mstsc has supported TLS for many years.
 
@@ -34,6 +36,7 @@ Separate processes, because the network must not talk to SYSTEM code directly:
 | Service | SYSTEM, session 0 | Starts the others, follows the console session, sends Ctrl+Alt+Del |
 | Network | LOCAL SERVICE, without privileges, low integrity | TLS, RDP and every byte from the client |
 | Console helper | SYSTEM, console session | Captures the input desktop and sends input. Has no network access |
+| User process | The user at the console | Clipboard and sound, so that data of the client never reaches a process that runs as SYSTEM |
 
 These processes talk through anonymous pipes. These have no name that another program could open, so the pipes need no authentication. The service passes them on when it starts a process. Messages have a fixed format and a maximum size, and the network process counts as untrusted: it can only ask for a login, send input, switch the capture on and off, ask for Ctrl+Alt+Del and write log lines. It gets access to the console only after a login that the service itself verified, and loses it when the client leaves.
 
@@ -64,7 +67,7 @@ With NLA, a credential provider hands the credentials to the login screen. That 
 1. **Done.** Service, processes, pipes and persistent certificate.
 2. **Done.** Windows accounts and attempt limits.
 3. **Done.** Credential provider, which completes the NLA mode.
-4. The option without NLA.
+4. **Done.** The option without NLA.
 
 ## Limits
 

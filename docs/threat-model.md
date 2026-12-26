@@ -35,6 +35,8 @@ An administrator, or malware already running as the user, is out of scope: both 
 | Fault in the login library | Windows loads it into every login screen, so a crash could hinder all logins. It is small, does nothing without the service and ignores UAC prompts. | Tested on one computer |
 | Desktop of another user | A client sees the console only while its own user, or nobody, is logged in there. | Tested on the installed service |
 | Valid but unauthorized account | Authorize by SID, deny by default. | Tested in the synthetic server |
+| Hostile clipboard content | Only known formats, checked for size and structure. It reaches Windows only through a process with the rights of the user, and only when somebody pastes. | Tested in `winrdpd`, `ipc` fuzz target |
+| Login form without NLA | Off by default. No image of the desktop and no input to it before the login. The limit on attempts applies. | Tested in `winrdpd` with a fake screen, once on the installed service |
 | Files of the client | Accept only relative paths that stay in the target directory and name no device. Refuse the whole list otherwise. The names arrive when the client copies, the content only when somebody pastes. | Tested in `winrdpd` over loopback, `ipc` fuzz target for its messages |
 | Pasted files that are malicious | None: they are not marked as coming from another computer, so Windows may not warn before it opens them. | Accepted for the dedicated virtual machine |
 | Files of the desktop | The client can read only what somebody at the desktop copied, through a process with the rights of the user. Links inside a copied directory are left out. | Reading by list and index tested in `winrdpd` with a fake desktop |
