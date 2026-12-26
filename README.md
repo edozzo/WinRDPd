@@ -21,6 +21,9 @@ The first test build downloads and compiles the experiments' dependencies.
 # Checks that DXGI can capture this desktop. Prints metadata only.
 cargo run --locked --example dxgi_probe
 
+# Reports how capture reacts while you lock, unlock or change the display mode.
+cargo run --locked --example dxgi_probe -- --watch 60
+
 # Serves a synthetic pattern on 127.0.0.1:3390 and prints a disposable login.
 cargo run --locked --example synthetic_server
 

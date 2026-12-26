@@ -8,9 +8,9 @@ Test machine: Windows Server 2022 Standard Evaluation, build 20348, Microsoft Ba
 
 ### M1. Can this desktop be captured without RDS?
 
-**Yes, on the test machine.** `examples/dxgi_probe.rs` duplicated the 1024 × 768 output and read 35 and 36 images in two 3 second runs. The images were not blank. TermService stayed stopped.
+**Yes, on the test machine.** `examples/dxgi_probe` duplicated the 1024 × 768 output and read 35 and 36 images in two 3 second runs. The images were not blank. TermService stayed stopped.
 
-Not covered: lock and unlock, display changes, rotation, multiple monitors, formats other than BGRA8, hardware adapters.
+Not covered: rotation, multiple monitors, formats other than BGRA8, hardware adapters.
 
 ### M2. Can IronRDP serve a client with mandatory NLA, without RDS?
 
@@ -25,7 +25,9 @@ Not covered: lock and unlock, display changes, rotation, multiple monitors, form
 
 A separate manual run closed 200 connections in mid-handshake. The process held 128 handles before and after.
 
-Not covered: mstsc, FreeRDP, Windows accounts, handle counts across full sessions, long sessions. The client and server share protocol crates, so a shared misreading of the specification would go unnoticed.
+The maintainer also connected with mstsc 10.0.20348.1 and the disposable login. The pattern appeared and the counter advanced. Two sessions, of 6 and 15 seconds, ended without a server error. mstsc dropped and reopened the connection around its prompts. One attempt reached the 10 second negotiation limit, and a later one succeeded. Typing a password may take longer than that, so the limit needs review before M5: a longer one lets a silent peer hold the only connection slot for longer.
+
+Not covered: FreeRDP, handle counts across full sessions, long sessions. The automated client and the server share protocol crates, so those tests alone could miss a shared misreading of the specification.
 
 ### M3. Can Windows accounts be authenticated and authorized safely?
 
@@ -39,19 +41,29 @@ These tests are ignored by default because they need the accounts. The module `w
 
 Not covered: domain accounts, Microsoft accounts, Kerberos, smart cards, lockout, attempt limits, mstsc.
 
-## Next
-
-### M2b. Do independent clients work?
-
-Connect with mstsc and FreeRDP to the synthetic server. Record versions and negotiated features. **Needs a person at the console** for the credential and certificate prompts.
-
 ### M4. Does capture stop when it must?
 
-Extend the probe to lock, unlock, display change and access loss. Check that session notifications arrive while TermService is stopped.
+**Yes, on the test machine.** One manual run of `dxgi_probe --watch`, with one lock of about 4.5 seconds and two display mode changes. TermService stayed stopped.
+
+- On lock, duplication failed with `DXGI_ERROR_ACCESS_LOST`. A new attempt failed with access denied, and none succeeded until unlock. No image arrived between the lock and unlock notifications.
+- Lock, unlock and display change notifications all arrived.
+- Each display change also ended duplication. A new one started at the new size, 1152 × 864 and then 1024 × 768.
+
+The notifications were printed about 0.1 seconds after the access loss. The probe polls, so this does not establish which came first. Access loss alone does not tell a lock from a display change.
+
+After unlock the probe could capture again at once. Windows does not ask for consent, so M5 must refuse to resume by itself.
+
+Not covered: locks longer than a few seconds, the secure desktop without a lock (UAC, Ctrl+Alt+Del), user switching, repeated runs.
+
+## Next
+
+### M2b. Does FreeRDP work?
+
+Connect FreeRDP to the synthetic server and record its version and the negotiated features.
 
 ### M5. View-only shadow server
 
-Combine the previous milestones: explicit local consent, visible status, revocation, one viewer, no input. Starts only after M4 succeeds. Add fuzzing of the connection sequence first, because the upstream fuzz targets do not reference the acceptor, server or CredSSP code.
+Combine the previous milestones: explicit local consent, visible status, revocation, one viewer, no input. Add fuzzing of the connection sequence first, because the upstream fuzz targets do not reference the acceptor, server or CredSSP code.
 
 ## Research
 
