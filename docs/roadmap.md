@@ -27,7 +27,18 @@ A separate manual run closed 200 connections in mid-handshake. The process held 
 
 The maintainer also connected with mstsc 10.0.20348.1 and the disposable login. The pattern appeared and the counter advanced. Two sessions, of 6 and 15 seconds, ended without a server error. mstsc dropped and reopened the connection around its prompts. One attempt reached the 10 second negotiation limit, and a later one succeeded. Typing a password may take longer than that, so the limit needs review before M5: a longer one lets a silent peer hold the only connection slot for longer.
 
-Not covered: FreeRDP, handle counts across full sessions, long sessions. The automated client and the server share protocol crates, so those tests alone could miss a shared misreading of the specification.
+Not covered: handle counts across full sessions, long sessions. The automated client and the server share protocol crates, so those tests alone could miss a shared misreading of the specification.
+
+### M2b. Does FreeRDP work?
+
+**Yes, with FreeRDP 3.34.2** (`sdl-freerdp`, MSYS2 package 3.34.2-1), in one run on loopback with the disposable login. TermService stayed stopped.
+
+- FreeRDP requested TLS, HYBRID and HYBRID_EX, and the server selected HYBRID_EX. CredSSP used version 6.
+- The 800 × 600 pattern had the right colors. The counter went from 12 to 46 in about 3.4 seconds, as expected at 10 frames per second.
+- A wrong password was refused with `STATUS_LOGON_FAILURE`, and `/sec:tls` with `HYBRID_REQUIRED_BY_SERVER`.
+- The server accepted new connections after each case. It reported closing the client window as a connection reset, so M5 must treat a reset as a normal end of session.
+
+Not covered: certificate checks (`/cert:ignore` was used), Windows accounts, the graphics pipeline, long sessions, FreeRDP on other systems.
 
 ### M3. Can Windows accounts be authenticated and authorized safely?
 
@@ -56,10 +67,6 @@ After unlock the probe could capture again at once. Windows does not ask for con
 Not covered: locks longer than a few seconds, the secure desktop without a lock (UAC, Ctrl+Alt+Del), user switching, repeated runs.
 
 ## Next
-
-### M2b. Does FreeRDP work?
-
-Connect FreeRDP to the synthetic server and record its version and the negotiated features.
 
 ### M5. View-only shadow server
 
