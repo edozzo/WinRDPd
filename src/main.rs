@@ -21,6 +21,7 @@ mod server;
 mod service;
 mod session;
 mod share;
+mod sound;
 mod viewing;
 mod window;
 

@@ -1,5 +1,6 @@
 //! IronRDP client for tests over loopback. Shared by the server and the synthetic example.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,8 @@ use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp_pdu::ironrdp_core::WriteBuf;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_rdpsnd::client::{Rdpsnd, RdpsndClientHandler};
+use ironrdp_rdpsnd::pdu::{AudioFormat, AudioFormatFlags, PitchPdu, VolumePdu, WaveFormat};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
@@ -40,6 +43,9 @@ pub struct Client {
     pub pointer: Option<Arc<DecodedPointer>>,
     #[allow(dead_code, reason = "not every test looks at it")]
     pub clipboard: Arc<Mutex<ClientClipboard>>,
+    /// Everything that was played.
+    #[allow(dead_code, reason = "not every test listens")]
+    pub sound: Arc<Mutex<Vec<u8>>>,
     /// Repeats the part of the connection sequence that a change of size needs.
     activation: (Config, u16, u16),
 }
@@ -55,6 +61,7 @@ impl Client {
         let tcp = TcpStream::connect(address).await.unwrap();
         let config = config(username, password, true, size);
         let clipboard = Arc::new(Mutex::new(ClientClipboard::default()));
+        let sound = Arc::new(Mutex::new(Vec::new()));
         let mut connector = ClientConnector::new(config.clone(), tcp.local_addr().unwrap())
             .with_static_channel(
                 DrdynvcClient::new()
@@ -62,7 +69,8 @@ impl Client {
             )
             .with_static_channel(CliprdrClient::new(Box::new(ClipboardBackend(Arc::clone(
                 &clipboard,
-            )))));
+            )))))
+            .with_static_channel(Rdpsnd::new(Box::new(Speaker(Arc::clone(&sound)))));
         let mut framed = TokioFramed::new(tcp);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -106,6 +114,7 @@ impl Client {
             image,
             pointer: None,
             clipboard,
+            sound,
         })
     }
 
@@ -236,6 +245,35 @@ impl Client {
             }
         }
     }
+}
+
+#[derive(Debug)]
+struct Speaker(Arc<Mutex<Vec<u8>>>);
+
+impl RdpsndClientHandler for Speaker {
+    fn get_flags(&self) -> AudioFormatFlags {
+        AudioFormatFlags::ALIVE
+    }
+
+    fn get_formats(&self) -> &[AudioFormat] {
+        &[AudioFormat {
+            format: WaveFormat::PCM,
+            n_channels: 2,
+            n_samples_per_sec: 44_100,
+            n_avg_bytes_per_sec: 176_400,
+            n_block_align: 4,
+            bits_per_sample: 16,
+            data: None,
+        }]
+    }
+
+    fn wave(&mut self, _format: &AudioFormat, _time: u32, data: Cow<'_, [u8]>) {
+        self.0.lock().unwrap().extend_from_slice(&data);
+    }
+
+    fn set_volume(&mut self, _volume: VolumePdu) {}
+    fn set_pitch(&mut self, _pitch: PitchPdu) {}
+    fn close(&mut self) {}
 }
 
 /// The clipboard of the client's computer.
@@ -372,7 +410,7 @@ pub fn config(
         hardware_id: None,
         request_data: None,
         autologon: false,
-        enable_audio_playback: false,
+        enable_audio_playback: true,
         enable_audio_capture: false,
         redirect_multiple_audio_devices: false,
         audio_playback_mode: None,

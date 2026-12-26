@@ -18,6 +18,9 @@ use rcgen::KeyPair;
 use tokio::time::timeout;
 
 const PRIVATE: &str = r"C:\Program Files\WinRDPd\private";
+const NO_FLAGS: KeyboardFlags = KeyboardFlags::empty();
+const CONTROL: (u8, KeyboardFlags) = (0x1D, NO_FLAGS);
+const PAUSE: Duration = Duration::from_secs(1);
 /// Enough for Windows to show the desktop, but not to create a new user profile.
 const LOGIN: Duration = Duration::from_secs(8);
 
@@ -126,42 +129,104 @@ async fn client_sees_the_console_through_ctrl_alt_del_and_after_a_reconnect() {
     assert!(difference(&desktop, &again) < 0.5);
 }
 
+/// Opens the Run dialog with this text in it.
+async fn run_dialog(client: &mut Client, text: &str) {
+    let content: Vec<u8> = text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let format = ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT);
+    client.copy(vec![(format, content)]).await;
+    // Windows and R.
+    press(client, &[(0x5B, KeyboardFlags::EXTENDED), (0x13, NO_FLAGS)]).await;
+    watch(client, 2 * PAUSE).await;
+    // Ctrl+V.
+    press(client, &[CONTROL, (0x2F, NO_FLAGS)]).await;
+    watch(client, PAUSE).await;
+}
+
 #[tokio::test]
 #[ignore = "needs the installed service and opens the Run dialog"]
 async fn text_is_copied_in_both_directions() {
-    const CONTROL: (u8, KeyboardFlags) = (0x1D, KeyboardFlags::empty());
-    const PAUSE: Duration = Duration::from_secs(1);
-    let text = || ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT);
-    let content: Vec<u8> = "però 😀 winrdpd\0"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
+    const TEXT: &str = "però 😀 winrdpd";
+    let format = ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT);
+    let mut client = log_in().await;
+    watch(&mut client, LOGIN).await;
+    run_dialog(&mut client, TEXT).await;
+    // Select everything.
+    press(&mut client, &[CONTROL, (0x1E, NO_FLAGS)]).await;
+    watch(&mut client, PAUSE).await;
+    client.clipboard.lock().unwrap().offered.clear();
+    // Copy.
+    press(&mut client, &[CONTROL, (0x2E, NO_FLAGS)]).await;
+    let pasted = timeout(Duration::from_secs(10), client.paste(format)).await;
+    // Escape.
+    press(&mut client, &[(0x01, NO_FLAGS)]).await;
+    let bytes = pasted.expect("nothing was copied").expect("no content");
+    let units: Vec<_> = bytes
+        .chunks(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
         .collect();
+    assert_eq!(String::from_utf16(&units).unwrap(), format!("{TEXT}\0"));
+}
+
+#[tokio::test]
+#[ignore = "needs the installed service, an output device and the Windows Audio service"]
+async fn client_hears_what_the_session_plays() {
+    const RATE: usize = 44_100;
+    const TONE: f64 = 440.0;
+    // Two seconds, one channel of 16 bits.
+    let samples: Vec<u8> = (0..2 * RATE)
+        .map(|at| at as f64 / RATE as f64 * TONE * std::f64::consts::TAU)
+        .flat_map(|angle| ((angle.sin() * 8000.0) as i16).to_le_bytes())
+        .collect();
+    let length = samples.len() as u32;
+    let mut wave = b"RIFF".to_vec();
+    wave.extend((36 + length).to_le_bytes());
+    wave.extend(b"WAVEfmt ");
+    wave.extend(16_u32.to_le_bytes());
+    wave.extend([1, 0, 1, 0]);
+    wave.extend((RATE as u32).to_le_bytes());
+    wave.extend((2 * RATE as u32).to_le_bytes());
+    wave.extend([2, 0, 16, 0]);
+    wave.extend(b"data");
+    wave.extend(length.to_le_bytes());
+    wave.extend(samples);
+    // Every user can read this directory.
+    let path = Path::new(r"C:\Users\Public\winrdpd-test.wav");
+    fs::write(path, wave).unwrap();
 
     let mut client = log_in().await;
     watch(&mut client, LOGIN).await;
-    client.copy(vec![(text(), content.clone())]).await;
-    // Windows and R.
-    press(
-        &mut client,
-        &[
-            (0x5B, KeyboardFlags::EXTENDED),
-            (0x13, KeyboardFlags::empty()),
-        ],
-    )
-    .await;
-    watch(&mut client, 2 * PAUSE).await;
-    // Paste and select everything.
-    for key in [0x2F, 0x1E] {
-        press(&mut client, &[CONTROL, (key, KeyboardFlags::empty())]).await;
-        watch(&mut client, PAUSE).await;
-    }
-    client.clipboard.lock().unwrap().offered.clear();
-    // Copy.
-    press(&mut client, &[CONTROL, (0x2E, KeyboardFlags::empty())]).await;
-    let pasted = timeout(Duration::from_secs(10), client.paste(text())).await;
-    // Escape.
-    press(&mut client, &[(0x01, KeyboardFlags::empty())]).await;
-    assert_eq!(pasted.expect("nothing was copied"), Some(content));
+    let play = format!(
+        "powershell -NoProfile -WindowStyle Hidden (New-Object Media.SoundPlayer '{}').PlaySync()",
+        path.display()
+    );
+    run_dialog(&mut client, &play).await;
+    client.sound.lock().unwrap().clear();
+    // Enter.
+    press(&mut client, &[(0x1C, NO_FLAGS)]).await;
+    // Its first start in a new session takes several seconds.
+    watch(&mut client, Duration::from_secs(16)).await;
+    fs::remove_file(path).unwrap();
+
+    // The left channel. A tone crosses zero upwards once in each period.
+    let heard: Vec<_> = client
+        .sound
+        .lock()
+        .unwrap()
+        .chunks(4)
+        .map(|frame| i16::from_le_bytes([frame[0], frame[1]]))
+        .collect();
+    let first = heard.iter().position(|sample| sample.abs() > 100);
+    let last = heard.iter().rposition(|sample| sample.abs() > 100);
+    let tone = &heard[first.expect("only silence")..=last.unwrap()];
+    let seconds = tone.len() as f64 / RATE as f64;
+    let periods = tone.windows(2).filter(|pair| pair[0] < 0 && pair[1] >= 0);
+    let frequency = periods.count() as f64 / seconds;
+    println!("{seconds:.2} s of {frequency:.0} Hz");
+    assert!((frequency - TONE).abs() < 5.0 && (1.8..2.2).contains(&seconds));
 }
 
 #[tokio::test]

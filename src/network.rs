@@ -24,7 +24,7 @@ use crate::ipc::{
     ToSession,
 };
 use crate::log::{log, set_sink};
-use crate::server::{self, Accounts, Clipboard, Identity, Login, Screen};
+use crate::server::{self, Accounts, Clipboard, Identity, Login, Screen, Sound};
 use crate::viewing::{Request, Viewing};
 
 /// Used until the first helper reports the real size. A later image corrects it.
@@ -47,10 +47,16 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
         let session = session.clone();
         move |message| session.tell(&ToSession::Share(message))
     });
+    let sound = Sound::new({
+        let session = session.clone();
+        move |on| {
+            session.tell(&ToSession::Listen(on));
+        }
+    });
     let (answer, answers) = mpsc::channel(1);
     thread::spawn({
         let console = console.clone();
-        let clipboard = clipboard.clone();
+        let (clipboard, sound) = (clipboard.clone(), sound.clone());
         move || {
             loop {
                 match ipc::receive(&mut input) {
@@ -63,7 +69,7 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
                     Ok(ToNetwork::Session { read, write }) => {
                         // SAFETY: as above.
                         let (read, write) = unsafe { (adopt(read), adopt(write)) };
-                        session.attach(read, write, &clipboard);
+                        session.attach(read, write, &clipboard, &sound);
                     }
                     Ok(ToNetwork::Answer { login, admitted }) => {
                         if admitted {
@@ -100,6 +106,7 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
             Some(Arc::new(move |width, height| console.fit(width, height)))
         },
         clipboard: Some(clipboard),
+        sound: Some(sound),
     };
     let accounts = ServiceAccounts {
         output: Arc::clone(&output),
@@ -309,7 +316,7 @@ impl Session {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn attach(&self, mut messages: File, input: File, clipboard: &Clipboard) {
+    fn attach(&self, mut messages: File, input: File, clipboard: &Clipboard, sound: &Sound) {
         let mut pipe = self.pipe();
         pipe.input = Some(input);
         pipe.number = pipe.number.wrapping_add(1);
@@ -318,12 +325,14 @@ impl Session {
         // What the client still expects from the process before.
         clipboard.desktop_ended();
         clipboard.desktop_started();
-        let (session, clipboard) = (self.clone(), clipboard.clone());
+        sound.desktop_started();
+        let (session, clipboard, sound) = (self.clone(), clipboard.clone(), sound.clone());
         // Ends with its process.
         thread::spawn(move || {
             while let Ok(message) = ipc::receive(&mut messages) {
                 match message {
                     FromSession::Share(message) => clipboard.receive(message),
+                    FromSession::Sound(samples) => sound.receive(samples),
                     FromSession::Log(line) => log(&format!("session: {line}")),
                 }
             }

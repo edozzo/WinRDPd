@@ -20,6 +20,9 @@ mod log;
 mod pointer;
 #[path = "../../src/share.rs"]
 mod share;
+#[path = "../../src/sound.rs"]
+#[allow(dead_code, reason = "only the limits are needed")]
+mod sound;
 #[path = "../../src/viewing.rs"]
 #[allow(dead_code, reason = "only the types are needed")]
 mod viewing;

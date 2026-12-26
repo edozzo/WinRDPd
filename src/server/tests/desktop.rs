@@ -86,6 +86,7 @@ async fn viewer_clicks_and_types_on_the_real_desktop() {
         capture: capture::start,
         resize: None,
         clipboard: None,
+        sound: None,
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let control = Control::new(input::send);

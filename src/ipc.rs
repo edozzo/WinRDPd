@@ -9,6 +9,7 @@ use crate::capture::{BYTES_PER_PIXEL, Frame};
 use crate::input::{Action, Held};
 use crate::pointer::{Pixels, Pointer, Shape};
 use crate::share::{CONTENT_LIMIT, Format, Share};
+use crate::sound::{BLOCK_LIMIT, FRAME};
 
 pub trait Message: Sized {
     /// The largest encoded size, checked before any allocation.
@@ -72,6 +73,8 @@ pub enum FromConsole {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ToSession {
     Share(Share),
+    /// Whether the client wants to hear what the session plays.
+    Listen(bool),
 }
 
 /// From the process of the user to the network process.
@@ -79,6 +82,8 @@ pub enum ToSession {
 pub enum FromSession {
     Share(Share),
     Log(String),
+    /// At most [`BLOCK_LIMIT`] bytes of samples.
+    Sound(Vec<u8>),
 }
 
 pub const ACTIONS_PER_MESSAGE: usize = 256;
@@ -418,12 +423,15 @@ impl Message for ToSession {
     fn encode(&self, output: &mut Vec<u8>) {
         match self {
             Self::Share(share) => encode_share(share, output),
+            Self::Listen(on) => output.extend_from_slice(&[4, (*on).into()]),
         }
     }
 
     fn decode(input: &mut Fields<'_>) -> Option<Self> {
-        let tag = input.u8()?;
-        decode_share(tag, input).map(Self::Share)
+        Some(match input.u8()? {
+            4 => Self::Listen(input.bool()?),
+            tag => Self::Share(decode_share(tag, input)?),
+        })
     }
 }
 
@@ -437,12 +445,19 @@ impl Message for FromSession {
                 output.push(4);
                 put_bytes(output, text.as_bytes());
             }
+            Self::Sound(samples) => {
+                output.push(5);
+                put_bytes(output, samples);
+            }
         }
     }
 
     fn decode(input: &mut Fields<'_>) -> Option<Self> {
         Some(match input.u8()? {
             4 => Self::Log(input.text()?),
+            5 => Self::Sound(input.bytes().filter(|samples| {
+                (1..=BLOCK_LIMIT).contains(&samples.len()) && samples.len().is_multiple_of(FRAME)
+            })?),
             tag => Self::Share(decode_share(tag, input)?),
         })
     }
@@ -688,8 +703,20 @@ mod tests {
             let message = FromSession::Share(share);
             assert_eq!(round_trip(&message), message);
         }
-        let message = FromSession::Log("ciao".to_owned());
+        for message in [
+            FromSession::Log("ciao".to_owned()),
+            FromSession::Sound(vec![1; 8]),
+        ] {
+            assert_eq!(round_trip(&message), message);
+        }
+        let message = ToSession::Listen(true);
         assert_eq!(round_trip(&message), message);
+        // Half a sample, nothing, and too much.
+        for length in [6, 0, BLOCK_LIMIT + FRAME] {
+            let mut bytes = Vec::new();
+            send(&mut bytes, &FromSession::Sound(vec![0; length])).unwrap();
+            assert!(receive::<FromSession>(&mut bytes.as_slice()).is_err());
+        }
         // The largest content fits.
         let largest = |length| {
             ToSession::Share(Share::Content {

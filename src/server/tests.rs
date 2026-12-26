@@ -11,6 +11,8 @@ use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_tokio::FramedWrite as _;
 use tokio::time::{sleep, timeout};
 
+use ironrdp_server::ServerEventSender;
+
 use super::client::Client;
 use super::*;
 use crate::input::{Action, Held};
@@ -34,6 +36,9 @@ struct Lab {
     /// The sizes that clients asked for.
     sizes: std::sync::mpsc::Receiver<(u32, u32)>,
     clipboard: Clipboard,
+    sound: Sound,
+    /// Whether the desktop should send sound.
+    listening: std::sync::mpsc::Receiver<bool>,
     /// What the desktop learned from the clipboard of the client.
     shared: std::sync::mpsc::Receiver<Share>,
     /// The sender of the current capture, which tests drop to simulate a lost desktop.
@@ -136,6 +141,10 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
     let frames = Arc::new(std::sync::Mutex::new(None));
     let (share, shared) = std::sync::mpsc::channel();
     let clipboard = Clipboard::new(move |message| share.send(message).is_ok());
+    let (listen, listening) = std::sync::mpsc::channel();
+    let sound = Sound::new(move |on| {
+        let _ = listen.send(on);
+    });
     let screen = Screen {
         size: || Ok(SIZE),
         capture: {
@@ -152,6 +161,7 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
             let _ = wanted.send((width, height));
         })),
         clipboard: Some(clipboard.clone()),
+        sound: Some(sound.clone()),
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -178,6 +188,8 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
             sizes,
             clipboard,
             shared,
+            sound,
+            listening,
             frames,
         })
         .await;
@@ -434,6 +446,49 @@ async fn content_is_copied_in_both_directions() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn sound_plays_only_while_a_client_listens() {
+    with_server(async |lab| {
+        for value in [1, 2] {
+            let mut client = lab.connect().await;
+            // Nobody listens before the client chose a format.
+            lab.sound.receive(vec![9; 400]);
+            while lab.listening.try_recv() != Ok(true) {
+                client.read().await.unwrap();
+            }
+            // A desktop that starts later is told too.
+            lab.sound.desktop_started();
+            assert_eq!(lab.listening.try_recv(), Ok(true));
+            lab.sound.receive(vec![value; 400]);
+            while client.sound.lock().unwrap().is_empty() {
+                client.read().await.unwrap();
+            }
+            assert_eq!(*client.sound.lock().unwrap(), [value; 400]);
+            drop(client);
+            while lab.listening.try_recv() != Ok(false) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sound_that_nobody_takes_is_dropped() {
+    let sound = Sound::new(|_| {});
+    let (sender, mut events) = mpsc::unbounded_channel();
+    ServerEventSender::set_sender(&mut sound.clone(), sender);
+    sound.listen_for_test();
+    for _ in 0..100 {
+        sound.receive(vec![1; 4]);
+    }
+    let mut waiting = 0;
+    while events.try_recv().is_ok() {
+        waiting += 1;
+    }
+    assert_eq!(waiting, 8);
 }
 
 #[tokio::test]

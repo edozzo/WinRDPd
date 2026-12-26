@@ -1,6 +1,7 @@
 //! RDP server that requires NLA and sends the desktop until the local user stops it.
 
 mod clipboard;
+mod sound;
 
 use std::error::Error;
 use std::net::SocketAddr;
@@ -34,6 +35,7 @@ use crate::log::log;
 use crate::pointer::{Pixels, Pointer};
 use crate::viewing::{Permission, Request};
 pub use clipboard::Clipboard;
+pub use sound::Sound;
 
 pub const USERNAME: &str = "winrdpd";
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
@@ -83,6 +85,7 @@ pub fn run(
         // Somebody else sits at this screen.
         resize: None,
         clipboard: None,
+        sound: None,
     };
     let identity = Identity::new().map_err(|error| error.to_string())?;
     run_with(
@@ -180,6 +183,7 @@ pub struct Screen<S, C> {
     /// Asks for the best resolution for a client of this size. A later image shows the result.
     pub resize: Option<Resize>,
     pub clipboard: Option<Clipboard>,
+    pub sound: Option<Sound>,
 }
 
 pub type Resize = Arc<dyn Fn(u32, u32) + Send + Sync>;
@@ -221,6 +225,7 @@ where
     let admitted = Arc::new(AtomicBool::new(false));
     let resize = screen.resize.clone();
     let clipboard = screen.clipboard.clone();
+    let sound = screen.sound.clone();
     let mut rdp = RdpServer::builder()
         .with_addr(address)
         .with_hybrid(TlsAcceptor::from(Arc::new(tls)), public_key.clone())
@@ -240,6 +245,7 @@ where
         .with_connection_policy(ConnectionPolicy::Reject)
         .with_negotiation_timeout(NEGOTIATION_TIMEOUT)
         .with_cliprdr_factory(clipboard.map(|clipboard| Box::new(clipboard) as _))
+        .with_sound_factory(sound.map(|sound| Box::new(sound) as _))
         .with_connection_handler(Some(Box::new(Connections {
             peer,
             resized,

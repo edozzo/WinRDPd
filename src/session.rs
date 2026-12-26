@@ -10,6 +10,7 @@ use std::thread;
 use crate::clipboard;
 use crate::ipc::{self, FromSession, ToSession};
 use crate::log::set_sink;
+use crate::sound::{self, Switch};
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let (mut orders, output) = crate::standard_pipes()?;
@@ -23,13 +24,22 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let log = Arc::clone(&send);
     set_sink(move |message| log(&FromSession::Log(ipc::shortened(message))));
 
+    let switch = Switch::default();
+    let samples = Arc::clone(&send);
+    sound::start(switch.clone(), move |block| {
+        samples(&FromSession::Sound(block))
+    });
+
     clipboard::run(
         move |message| send(&FromSession::Share(message)),
         move |clipboard| {
             thread::spawn(move || {
                 // An error means that the network process ended or sent nonsense.
-                while let Ok(ToSession::Share(message)) = ipc::receive(&mut orders) {
-                    clipboard.pass(message);
+                while let Ok(message) = ipc::receive(&mut orders) {
+                    match message {
+                        ToSession::Share(message) => clipboard.pass(message),
+                        ToSession::Listen(on) => switch.turn(on),
+                    }
                 }
                 std::process::exit(0);
             });
