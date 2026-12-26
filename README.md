@@ -37,7 +37,7 @@ cargo run --locked --release -- uninstall
 
 The installer needs `winrdpd.exe` and `winrdpd_login.dll` in the same directory. Windows loads the library into the login screen. The installer adds no firewall rule, but prints the command for one. Unlocking, logging in and Ctrl+Alt+Del need the Windows policy `SoftwareSASGeneration` for services. Many clients send it with Ctrl+Alt+End.
 
-Through the service, the clipboard works in both directions for text, images, HTML, rich text and files. The client hears what the session plays, if the computer has an output device and the Windows Audio service runs. The console changes to the largest resolution that fits the client window, until the client leaves. Only one monitor is shown.
+Through the service, the clipboard works in both directions for text, images, HTML, rich text and files. The client hears what the session plays, if the computer has an output device and the Windows Audio service runs. The console changes to the largest resolution that fits the client window, until the client leaves. Several monitors appear as one picture and keep their resolution. That could only be tested in parts, because the test machine has one monitor.
 
 `install without-nla` is for clients that cannot use NLA. They then get a login form of WinRDPd over TLS. **Everybody who can reach the port sees that form**, and can hold the only connection for two minutes.
 

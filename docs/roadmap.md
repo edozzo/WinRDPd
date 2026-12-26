@@ -177,7 +177,15 @@ On 2026-12-26, with the installed service, TermService stopped, an IronRDP clien
 
 **The virtual machine hung twice during such tests**, at 12:14 and about 13:35, and needed a hard restart. Both times a test was moving the console to another session. Many other switches went well, and Windows left no dump, so the cause is unknown. It may lie in the display software of the virtual machine.
 
-Not covered: mstsc and FreeRDP for all of this, images and rich text on a real desktop, very large files, several monitors.
+Not covered: mstsc and FreeRDP for all of this, images and rich text on a real desktop, very large files.
+
+### M11. Several monitors
+
+**Implemented, but never run with a second monitor**, because the test machine has only one. The client sees the smallest area around all monitors as one picture. Desktop duplication tells when something changed, and GDI copies the picture. This avoids special cases for rotation and graphics adapters, but may be slower. The resolution stays as it is.
+
+Unit tests cover the geometry and the pointer that moves between monitors. A local test copied a part of the real desktop that does not start at its corner. With one monitor the images take the same way as before.
+
+To check on a computer with several monitors: the picture, clicks on each monitor, the pointer between them, different scaling, a monitor that is added or removed, the speed.
 
 ## Research
 

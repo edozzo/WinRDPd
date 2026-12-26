@@ -88,13 +88,17 @@ fn show(mut output: File, switches: &Receiver<bool>) -> std::io::Result<()> {
                 duplicator = None;
             }
             let new_size = display::size()?;
+            // Another monitor may have come, which no duplicator watches yet.
+            if size.is_some_and(|size| size != new_size) {
+                duplicator = None;
+            }
             if !capturing {
                 return Ok((new_size, Changes::default()));
             }
             let changes = match &duplicator {
                 Some(duplicator) => duplicator.next()?,
                 None => {
-                    duplicator = Some(Duplicator::primary()?);
+                    duplicator = Some(Duplicator::new()?);
                     Changes {
                         image: Some(capture::snapshot()?),
                         pointer: None,

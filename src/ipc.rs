@@ -6,6 +6,7 @@
 use std::io::{self, Read, Write};
 
 use crate::capture::{BYTES_PER_PIXEL, Frame};
+use crate::display::PIXEL_LIMIT;
 use crate::input::{Action, Held};
 use crate::pointer::{Pixels, Pointer, Shape};
 use crate::share::{CONTENT_LIMIT, FILE_LIMIT, File, Format, Kind, Share, is_safe_path};
@@ -389,7 +390,7 @@ fn decode_held(input: &mut Fields<'_>) -> Option<Held> {
 
 impl Message for FromConsole {
     /// Enough for an image of 7680 × 4320 pixels.
-    const LIMIT: usize = 7680 * 4320 * BYTES_PER_PIXEL + 16;
+    const LIMIT: usize = PIXEL_LIMIT * BYTES_PER_PIXEL + 16;
 
     fn encode(&self, output: &mut Vec<u8>) {
         let (tag, width, height, pixels): (_, _, _, &[u8]) = match self {

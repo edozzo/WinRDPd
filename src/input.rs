@@ -17,11 +17,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    SendInput,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
+use crate::display;
 use crate::viewing::Permission;
 
 /// Something that stays down until it is released.
@@ -44,7 +45,7 @@ pub enum Held {
 pub enum Action {
     Down(Held),
     Up(Held),
-    /// Position on the primary display, where 65536 stands for its whole width or height.
+    /// Position in the visible area, where 65536 stands for its whole width or height.
     MoveTo(i32, i32),
     MoveBy(i32, i32),
     /// Positive values scroll up.
@@ -282,7 +283,14 @@ fn input(action: Action) -> INPUT {
     match action {
         Action::Down(held) => held_input(held, true),
         Action::Up(held) => held_input(held, false),
-        Action::MoveTo(x, y) => mouse_input(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE),
+        Action::MoveTo(x, y) => {
+            let mut flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+            // Otherwise Windows counts from the corner of the primary monitor.
+            if display::is_complete() {
+                flags |= MOUSEEVENTF_VIRTUALDESK;
+            }
+            mouse_input(x, y, 0, flags)
+        }
         Action::MoveBy(x, y) => mouse_input(x, y, 0, MOUSEEVENTF_MOVE),
         Action::Wheel(amount) => mouse_input(0, 0, amount, MOUSEEVENTF_WHEEL),
         Action::HorizontalWheel(amount) => mouse_input(0, 0, amount, MOUSEEVENTF_HWHEEL),
