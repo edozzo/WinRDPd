@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroUsize};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
@@ -14,15 +14,16 @@ use ironrdp_server::{
     PostConnectionAction, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, ServerError,
     ServerResult,
 };
-use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
-use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
 use crate::capture::{self, BYTES_PER_PIXEL, Frame};
 use crate::input::{self, Control, Session};
+use crate::log::log;
 use crate::viewing::{Permission, Request};
 
 pub const USERNAME: &str = "winrdpd";
@@ -42,7 +43,26 @@ pub fn disposable_password() -> Result<String, getrandom::Error> {
         .collect())
 }
 
-/// Serves until an error occurs. Every login sends a request, which the window answers.
+/// What the server proves to its clients. Both parts are in DER form.
+pub struct Identity {
+    pub certificate: Vec<u8>,
+    pub key: Vec<u8>,
+}
+
+impl Identity {
+    /// Creates a self-signed certificate with a new key.
+    pub fn new() -> Result<Self, rcgen::Error> {
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(["winrdpd".to_owned()])?;
+        Ok(Self {
+            certificate: cert.der().to_vec(),
+            key: signing_key.serialize_der(),
+        })
+    }
+}
+
+/// Serves the desktop of this process until an error occurs. Every login sends a request,
+/// which the window answers.
 pub fn run(
     address: SocketAddr,
     password: String,
@@ -52,18 +72,36 @@ pub fn run(
         size: || capture::display_size().map_err(|error| error.to_string()),
         capture: capture::start,
     };
+    let identity = Identity::new().map_err(|error| error.to_string())?;
+    run_with(
+        address,
+        password,
+        identity,
+        requests,
+        screen,
+        Control::new(input::send),
+    )
+}
+
+/// Like [`run`], but images and input go elsewhere.
+pub fn run_with<S, C>(
+    address: SocketAddr,
+    password: String,
+    identity: Identity,
+    requests: std::sync::mpsc::Sender<Request>,
+    screen: Screen<S, C>,
+    control: Control,
+) -> Result<(), String>
+where
+    S: Fn() -> Result<(u32, u32), String> + Send + 'static,
+    C: Fn() -> mpsc::Receiver<Frame> + Clone + Send + Sync + 'static,
+{
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(Into::into)
         .and_then(|runtime| {
-            let mut server = build(
-                address,
-                password,
-                requests,
-                screen,
-                Control::new(input::send),
-            )?;
+            let mut server = build(address, password, identity, requests, screen, control)?;
             tokio::task::LocalSet::new().block_on(&runtime, server.rdp.run())?;
             Ok(())
         });
@@ -71,11 +109,12 @@ pub fn run(
     result.map_err(|error: Box<dyn Error>| error.to_string())
 }
 
-/// Where the images come from. Tests replace it.
+/// Where the images come from.
 #[derive(Clone, Copy)]
-struct Screen<S, C> {
-    size: S,
-    capture: C,
+pub struct Screen<S, C> {
+    pub size: S,
+    /// Starts a capture that ends when the receiver is dropped. A closed channel ends the session.
+    pub capture: C,
 }
 
 struct Server {
@@ -88,31 +127,30 @@ struct Server {
 fn build<S, C>(
     address: SocketAddr,
     password: String,
+    identity: Identity,
     requests: std::sync::mpsc::Sender<Request>,
     screen: Screen<S, C>,
     control: Control,
 ) -> Result<Server, Box<dyn Error>>
 where
     S: Fn() -> Result<(u32, u32), String> + Send + 'static,
-    C: Fn() -> mpsc::Receiver<Frame> + Clone + Send + 'static,
+    C: Fn() -> mpsc::Receiver<Frame> + Clone + Send + Sync + 'static,
 {
-    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(["winrdpd".to_owned()])?;
-    let public_key = signing_key.public_key_raw().to_vec();
+    let key = PrivatePkcs8KeyDer::from(identity.key);
+    let public_key = KeyPair::try_from(&key)?.public_key_raw().to_vec();
 
     // TlsIdentityCtx::make_acceptor is avoided because it honors SSLKEYLOGFILE, which
     // writes TLS session secrets to disk.
     let tls = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-        )?;
+        .with_single_cert(vec![CertificateDer::from(identity.certificate)], key.into())?;
 
     let size = checked_size((screen.size)()?).ok_or("unsupported display size")?;
     let (peer, viewer) = watch::channel(None);
     // The handle exists only once the server that owns the display is built.
     let disconnect = Arc::new(OnceLock::new());
+    let resized = Resized::default();
     let mut rdp = RdpServer::builder()
         .with_addr(address)
         .with_hybrid(TlsAcceptor::from(Arc::new(tls)), public_key.clone())
@@ -124,13 +162,14 @@ where
             requests,
             control,
             disconnect: Arc::clone(&disconnect),
+            resized: resized.clone(),
         })
         // Without optional codecs, updates use the baseline lossless bitmap encoding.
         .with_bitmap_codecs(BitmapCodecs::default())
         // The upstream default lets a second authenticated client evict the first.
         .with_connection_policy(ConnectionPolicy::Reject)
         .with_negotiation_timeout(NEGOTIATION_TIMEOUT)
-        .with_connection_handler(Some(Box::new(Connections { peer })))
+        .with_connection_handler(Some(Box::new(Connections { peer, resized })))
         .build();
     disconnect.get_or_init(|| rdp.error_info_disconnect_handle());
     // A client can ask for a full redraw as often as it likes.
@@ -146,6 +185,7 @@ where
 /// Remembers the current peer and prints outcomes. Credentials never reach these callbacks.
 struct Connections {
     peer: watch::Sender<Option<SocketAddr>>,
+    resized: Resized,
 }
 
 impl ConnectionHandler for Connections {
@@ -156,7 +196,9 @@ impl ConnectionHandler for Connections {
 
     fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
         let peer = *self.peer.borrow();
-        println!("login: peer={peer:?} success={success} reason={reason:?}");
+        log(&format!(
+            "login: peer={peer:?} success={success} reason={reason:?}"
+        ));
     }
 
     fn on_disconnected(
@@ -165,8 +207,12 @@ impl ConnectionHandler for Connections {
         duration: Duration,
         error: Option<&ServerError>,
     ) -> PostConnectionAction {
+        // The client may have left in the middle of a change of size.
+        self.resized.take();
         // Clients that close their window often end with a reset, so an error is not a fault.
-        println!("closed: peer={peer} duration={duration:.1?} error={error:?}");
+        log(&format!(
+            "closed: peer={peer} duration={duration:.1?} error={error:?}"
+        ));
         PostConnectionAction::Continue
     }
 }
@@ -186,17 +232,19 @@ struct Display<S, C> {
     requests: std::sync::mpsc::Sender<Request>,
     control: Control,
     disconnect: Arc<OnceLock<ErrorInfoDisconnectHandle>>,
+    resized: Resized,
 }
 
 #[async_trait::async_trait]
 impl<S, C> RdpServerDisplay for Display<S, C>
 where
     S: Fn() -> Result<(u32, u32), String> + Send,
-    C: Fn() -> mpsc::Receiver<Frame> + Clone + Send + 'static,
+    C: Fn() -> mpsc::Receiver<Frame> + Clone + Send + Sync + 'static,
 {
     async fn size(&mut self) -> DesktopSize {
-        // On failure the old size stays. Images of another size end the session.
-        if let Some(size) = (self.screen.size)().ok().and_then(checked_size) {
+        // On failure the old size stays, and the next image corrects it.
+        let size = self.resized.size();
+        if let Some(size) = size.or_else(|| (self.screen.size)().ok().and_then(checked_size)) {
             self.size = size;
         }
         DesktopSize {
@@ -205,22 +253,44 @@ where
         }
     }
 
-    /// Runs once for each client, after it authenticated.
+    /// Runs after a client authenticated, and again after each change of size.
     async fn updates(
         &mut self,
         _context: DisplayContext,
     ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
-        let (request, permission) = Request::new(*self.viewer.borrow());
-        // Without a window nobody can answer. The dropped request then refuses the client.
-        let _ = self.requests.send(request);
+        let live = match self.resized.take() {
+            Some(old) => {
+                if let Some(size) = old.waiting_size() {
+                    self.size = size;
+                }
+                // First, because the end of the old input session would also end a new one.
+                drop(old.input);
+                Live {
+                    input: self.control.begin(old.permission.clone(), self.size),
+                    permission: old.permission,
+                    size: self.size,
+                    frames: old.frames,
+                    waiting: old.waiting,
+                }
+            }
+            None => {
+                let (request, permission) = Request::new(*self.viewer.borrow());
+                // Without a window nobody can answer. The dropped request then refuses the client.
+                let _ = self.requests.send(request);
+                Live {
+                    input: self.control.begin(permission.clone(), self.size),
+                    permission,
+                    size: self.size,
+                    frames: None,
+                    waiting: None,
+                }
+            }
+        };
         Ok(Box::new(Updates {
-            input: Some(self.control.begin(permission.clone(), self.size)),
-            permission,
-            size: self.size,
+            live: Some(live),
             capture: self.screen.capture.clone(),
-            frames: None,
             disconnect: self.disconnect.get().cloned(),
-            ended: false,
+            resized: self.resized.clone(),
         }))
     }
 
@@ -229,58 +299,109 @@ where
     }
 }
 
-struct Updates<C> {
+/// A session in progress. It moves through [`Resized`] while the client changes its size.
+struct Live {
     /// Input passes only while this exists.
-    input: Option<Session>,
+    input: Session,
     permission: Permission,
     size: Size,
-    capture: C,
     /// Exists only after the window admitted the viewer.
     frames: Option<mpsc::Receiver<Frame>>,
-    disconnect: Option<ErrorInfoDisconnectHandle>,
-    ended: bool,
+    /// The first image of a new size.
+    waiting: Option<Frame>,
 }
 
-impl<C> Updates<C>
-where
-    C: Fn() -> mpsc::Receiver<Frame> + Send,
-{
+/// Holds the session between the last image of the old size and the first of the new one.
+#[derive(Clone, Default)]
+struct Resized(Arc<Mutex<Option<Live>>>);
+
+impl Resized {
+    fn put(&self, live: Live) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(live);
+    }
+
+    fn take(&self) -> Option<Live> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    fn size(&self) -> Option<Size> {
+        let live = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        live.as_ref()?.waiting_size()
+    }
+}
+
+struct Updates<C> {
+    /// Exists until the session ends or changes its size.
+    live: Option<Live>,
+    capture: C,
+    disconnect: Option<ErrorInfoDisconnectHandle>,
+    resized: Resized,
+}
+
+impl Live {
+    fn waiting_size(&self) -> Option<Size> {
+        let frame = self.waiting.as_ref()?;
+        checked_size((frame.width, frame.height))
+    }
+
     /// Returns the next image, or `None` when the viewer must leave. Cancel safe.
-    async fn next_image(&mut self) -> Option<DisplayUpdate> {
+    async fn next_image<C>(&mut self, capture: &C) -> Option<Frame>
+    where
+        C: Fn() -> mpsc::Receiver<Frame>,
+    {
+        if self.permission.is_valid()
+            && let Some(frame) = self.waiting.take()
+        {
+            return Some(frame);
+        }
         let frames = match &mut self.frames {
             Some(frames) => frames,
             None => {
                 if !self.permission.granted().await {
                     return None;
                 }
-                self.frames.insert((self.capture)())
+                self.frames.insert(capture())
             }
         };
-        let frame = tokio::select! {
+        tokio::select! {
             // First, so that an image already waiting is not sent after the user stopped.
             biased;
             () = self.permission.ended() => None,
             frame = frames.recv() => frame,
-        };
-        frame.and_then(|frame| bitmap(frame, self.size))
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl<C> RdpServerDisplayUpdates for Updates<C>
 where
-    C: Fn() -> mpsc::Receiver<Frame> + Send,
+    C: Fn() -> mpsc::Receiver<Frame> + Send + Sync,
 {
     /// The server drops this future whenever something else happens, then calls again.
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
-        if !self.ended {
-            if let Some(image) = self.next_image().await {
+        if let Some(live) = &mut self.live {
+            let frame = live.next_image(&self.capture).await;
+            let size = live.size;
+            let new_size = frame
+                .as_ref()
+                .and_then(|frame| checked_size((frame.width, frame.height)))
+                .filter(|new_size| *new_size != size);
+            if let Some((width, height)) = new_size
+                && let Some(mut live) = self.live.take()
+            {
+                live.waiting = frame;
+                self.resized.put(live);
+                // The server now negotiates the size with the client and calls `updates` again.
+                return Ok(Some(DisplayUpdate::Resize(DesktopSize {
+                    width: width.get(),
+                    height: height.get(),
+                })));
+            }
+            if let Some(image) = frame.and_then(|frame| bitmap(frame, size)) {
                 return Ok(Some(image));
             }
-            self.ended = true;
             // Stops the capture and releases held keys.
-            self.frames = None;
-            self.input = None;
+            self.live = None;
             // Without a reason, a client may take the end for a network fault and reconnect by
             // itself right after the user stopped it.
             let reason =

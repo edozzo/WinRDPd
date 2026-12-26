@@ -2,23 +2,29 @@
 
 use std::net::SocketAddr;
 
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationSequence, ConnectionActivationState,
+};
 use ironrdp_connector::{
     ClientConnector, Config, ConnectionOutcome, ConnectionResult, ConnectorResult, Credentials,
     DesktopSize,
 };
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
+use ironrdp_pdu::ironrdp_core::WriteBuf;
 use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
-use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+use ironrdp_tokio::{FramedWrite as _, TokioFramed, single_sequence_step};
 use tokio::net::TcpStream;
 
 pub struct Client {
     pub framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
     stage: ActiveStage,
     pub image: DecodedImage,
+    /// Repeats the part of the connection sequence that a change of size needs.
+    activation: (Config, u16, u16),
 }
 
 impl Client {
@@ -30,10 +36,8 @@ impl Client {
         size: DesktopSize,
     ) -> ConnectorResult<Self> {
         let tcp = TcpStream::connect(address).await.unwrap();
-        let mut connector = ClientConnector::new(
-            config(username, password, true, size),
-            tcp.local_addr().unwrap(),
-        );
+        let config = config(username, password, true, size);
+        let mut connector = ClientConnector::new(config.clone(), tcp.local_addr().unwrap());
         let mut framed = TokioFramed::new(tcp);
         let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
 
@@ -69,7 +73,9 @@ impl Client {
             result.desktop_size.width,
             result.desktop_size.height,
         );
+        let activation = (config, result.io_channel_id, result.user_channel_id);
         Ok(Self {
+            activation,
             framed,
             stage: active_stage(result),
             image,
@@ -95,11 +101,46 @@ impl Client {
                         .await
                         .map_err(|error| error.to_string())?;
                 }
+                ActiveStageOutput::DeactivateAll => self.reactivate().await?,
                 ActiveStageOutput::Terminate(reason) => return Err(reason.to_string()),
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Follows a change of the desktop size.
+    async fn reactivate(&mut self) -> Result<(), String> {
+        let (config, io_channel_id, user_channel_id) = self.activation.clone();
+        let mut sequence =
+            ConnectionActivationSequence::new(config, io_channel_id, user_channel_id);
+        let mut buffer = WriteBuf::new();
+        loop {
+            single_sequence_step(&mut self.framed, &mut sequence, &mut buffer)
+                .await
+                .map_err(|error| error.to_string())?;
+            if let ConnectionActivationState::Finalized {
+                desktop_size,
+                share_id,
+                static_channel_chunk_size,
+                enable_server_pointer,
+                pointer_software_rendering,
+                ..
+            } = sequence.connection_activation_state()
+            {
+                assert!(self.stage.reactivate(
+                    io_channel_id,
+                    user_channel_id,
+                    share_id,
+                    enable_server_pointer,
+                    pointer_software_rendering,
+                    static_channel_chunk_size,
+                ));
+                self.image =
+                    DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+                return Ok(());
+            }
+        }
     }
 }
 

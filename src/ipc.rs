@@ -1,0 +1,443 @@
+//! Messages between the processes of the service.
+//!
+//! The network process handles hostile data, so the others treat everything it sends as
+//! hostile too. A message is a length, a tag and fields in little endian order.
+
+use std::io::{self, Read, Write};
+
+use crate::capture::{BYTES_PER_PIXEL, Frame};
+use crate::input::{Action, Held};
+
+pub trait Message: Sized {
+    /// The largest encoded size, checked before any allocation.
+    const LIMIT: usize;
+    fn encode(&self, output: &mut Vec<u8>);
+    fn decode(input: &mut Fields<'_>) -> Option<Self>;
+}
+
+/// From the service to the network process.
+pub enum ToNetwork {
+    /// Always the first message.
+    Settings {
+        password: String,
+        certificate: Vec<u8>,
+        key: Vec<u8>,
+    },
+    /// Handles, valid in the receiving process, of the pipes to a new console helper.
+    Console { read: u64, write: u64 },
+}
+
+/// From the network process to the service.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FromNetwork {
+    /// The client pressed Ctrl+Alt+Del.
+    SecureAttention,
+    Log(String),
+}
+
+/// From the network process to the console helper.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ToConsole {
+    /// Starts with a complete image, also when the capture already runs.
+    Capture(bool),
+    /// At most [`ACTIONS_PER_MESSAGE`].
+    Input(Vec<Action>),
+}
+
+/// From the console helper to the network process.
+pub enum FromConsole {
+    Size(u32, u32),
+    Image(Frame),
+}
+
+pub const ACTIONS_PER_MESSAGE: usize = 256;
+
+pub fn send<M: Message>(output: &mut impl Write, message: &M) -> io::Result<()> {
+    let mut bytes = vec![0; 4];
+    message.encode(&mut bytes);
+    let length = bytes.len() - 4;
+    if length > M::LIMIT {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    bytes[..4].copy_from_slice(&(length as u32).to_le_bytes());
+    output.write_all(&bytes)?;
+    output.flush()
+}
+
+pub fn receive<M: Message>(input: &mut impl Read) -> io::Result<M> {
+    let mut length = [0; 4];
+    input.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length) as usize;
+    if length > M::LIMIT {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; length];
+    input.read_exact(&mut bytes)?;
+    let mut fields = Fields(&bytes);
+    M::decode(&mut fields)
+        .filter(|_| fields.0.is_empty())
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+/// The part of a message that was not read yet.
+pub struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(length)?;
+        self.0 = rest;
+        Some(taken)
+    }
+
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        self.take(N)?.try_into().ok()
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.array().map(|[byte]| byte)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    fn i32(&mut self) -> Option<i32> {
+        self.array().map(i32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.array().map(u64::from_le_bytes)
+    }
+
+    fn bytes(&mut self) -> Option<Vec<u8>> {
+        let length = self.u32()? as usize;
+        self.take(length).map(<[u8]>::to_vec)
+    }
+
+    fn text(&mut self) -> Option<String> {
+        String::from_utf8(self.bytes()?).ok()
+    }
+}
+
+fn put_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
+    // Too long a field makes the message exceed its limit, which `send` refuses.
+    output.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    output.extend_from_slice(bytes);
+}
+
+impl Message for ToNetwork {
+    const LIMIT: usize = 64 * 1024;
+
+    fn encode(&self, output: &mut Vec<u8>) {
+        match self {
+            Self::Settings {
+                password,
+                certificate,
+                key,
+            } => {
+                output.push(0);
+                put_bytes(output, password.as_bytes());
+                put_bytes(output, certificate);
+                put_bytes(output, key);
+            }
+            Self::Console { read, write } => {
+                output.push(1);
+                output.extend_from_slice(&read.to_le_bytes());
+                output.extend_from_slice(&write.to_le_bytes());
+            }
+        }
+    }
+
+    fn decode(input: &mut Fields<'_>) -> Option<Self> {
+        Some(match input.u8()? {
+            0 => Self::Settings {
+                password: input.text()?,
+                certificate: input.bytes()?,
+                key: input.bytes()?,
+            },
+            1 => Self::Console {
+                read: input.u64()?,
+                write: input.u64()?,
+            },
+            _ => return None,
+        })
+    }
+}
+
+impl Message for FromNetwork {
+    const LIMIT: usize = 8 * 1024;
+
+    fn encode(&self, output: &mut Vec<u8>) {
+        match self {
+            Self::SecureAttention => output.push(0),
+            Self::Log(text) => {
+                output.push(1);
+                put_bytes(output, text.as_bytes());
+            }
+        }
+    }
+
+    fn decode(input: &mut Fields<'_>) -> Option<Self> {
+        Some(match input.u8()? {
+            0 => Self::SecureAttention,
+            1 => Self::Log(input.text()?),
+            _ => return None,
+        })
+    }
+}
+
+impl Message for ToConsole {
+    const LIMIT: usize = 1 + ACTIONS_PER_MESSAGE * 9;
+
+    fn encode(&self, output: &mut Vec<u8>) {
+        match self {
+            Self::Capture(on) => output.extend_from_slice(&[0, (*on).into()]),
+            Self::Input(actions) => {
+                output.push(1);
+                for action in actions {
+                    encode_action(*action, output);
+                }
+            }
+        }
+    }
+
+    fn decode(input: &mut Fields<'_>) -> Option<Self> {
+        Some(match input.u8()? {
+            0 => Self::Capture(match input.u8()? {
+                0 => false,
+                1 => true,
+                _ => return None,
+            }),
+            1 => {
+                let mut actions = Vec::new();
+                while !input.0.is_empty() {
+                    actions.push(decode_action(input)?);
+                }
+                Self::Input(actions)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// At most nine bytes.
+fn encode_action(action: Action, output: &mut Vec<u8>) {
+    let (tag, numbers): (u8, &[i32]) = match action {
+        Action::Down(held) => return encode_held(0, held, output),
+        Action::Up(held) => return encode_held(1, held, output),
+        Action::MoveTo(x, y) => (2, &[x, y]),
+        Action::MoveBy(x, y) => (3, &[x, y]),
+        Action::Wheel(amount) => (4, &[amount]),
+        Action::HorizontalWheel(amount) => (5, &[amount]),
+    };
+    output.push(tag);
+    for number in numbers {
+        output.extend_from_slice(&number.to_le_bytes());
+    }
+}
+
+fn encode_held(tag: u8, held: Held, output: &mut Vec<u8>) {
+    let (kind, value) = match held {
+        Held::Key {
+            code,
+            extended: false,
+        } => (0, code.into()),
+        Held::Key {
+            code,
+            extended: true,
+        } => (1, code.into()),
+        Held::Unicode(unit) => (2, unit),
+        Held::Left => (3, 0),
+        Held::Right => (4, 0),
+        Held::Middle => (5, 0),
+        Held::X1 => (6, 0),
+        Held::X2 => (7, 0),
+    };
+    output.extend_from_slice(&[tag, kind]);
+    output.extend_from_slice(&value.to_le_bytes());
+}
+
+fn decode_action(input: &mut Fields<'_>) -> Option<Action> {
+    Some(match input.u8()? {
+        0 => Action::Down(decode_held(input)?),
+        1 => Action::Up(decode_held(input)?),
+        2 => Action::MoveTo(input.i32()?, input.i32()?),
+        3 => Action::MoveBy(input.i32()?, input.i32()?),
+        4 => Action::Wheel(input.i32()?),
+        5 => Action::HorizontalWheel(input.i32()?),
+        _ => return None,
+    })
+}
+
+fn decode_held(input: &mut Fields<'_>) -> Option<Held> {
+    let kind = input.u8()?;
+    let value = input.array().map(u16::from_le_bytes)?;
+    Some(match kind {
+        0 | 1 => Held::Key {
+            code: value.try_into().ok()?,
+            extended: kind == 1,
+        },
+        2 => Held::Unicode(value),
+        // Buttons have no value.
+        3 if value == 0 => Held::Left,
+        4 if value == 0 => Held::Right,
+        5 if value == 0 => Held::Middle,
+        6 if value == 0 => Held::X1,
+        7 if value == 0 => Held::X2,
+        _ => return None,
+    })
+}
+
+impl Message for FromConsole {
+    /// Enough for an image of 7680 × 4320 pixels.
+    const LIMIT: usize = 7680 * 4320 * BYTES_PER_PIXEL + 16;
+
+    fn encode(&self, output: &mut Vec<u8>) {
+        let (tag, width, height, pixels): (_, _, _, &[u8]) = match self {
+            Self::Size(width, height) => (0, width, height, &[]),
+            Self::Image(frame) => (1, &frame.width, &frame.height, &frame.pixels),
+        };
+        output.reserve_exact(9 + pixels.len());
+        output.push(tag);
+        output.extend_from_slice(&width.to_le_bytes());
+        output.extend_from_slice(&height.to_le_bytes());
+        output.extend_from_slice(pixels);
+    }
+
+    fn decode(input: &mut Fields<'_>) -> Option<Self> {
+        let tag = input.u8()?;
+        let (width, height) = (input.u32()?, input.u32()?);
+        match tag {
+            0 => Some(Self::Size(width, height)),
+            1 => {
+                let length = (width as usize)
+                    .checked_mul(height as usize)?
+                    .checked_mul(BYTES_PER_PIXEL)?;
+                Some(Self::Image(Frame {
+                    width,
+                    height,
+                    pixels: input.take(length)?.to_vec(),
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip<M: Message>(message: &M) -> M {
+        let mut bytes = Vec::new();
+        send(&mut bytes, message).unwrap();
+        receive(&mut bytes.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn input_survives_the_trip() {
+        let held = [
+            Held::Key {
+                code: 0x53,
+                extended: true,
+            },
+            Held::Key {
+                code: 1,
+                extended: false,
+            },
+            Held::Unicode(0x20AC),
+            Held::Left,
+            Held::Right,
+            Held::Middle,
+            Held::X1,
+            Held::X2,
+        ];
+        let mut actions: Vec<_> = held
+            .into_iter()
+            .flat_map(|held| [Action::Down(held), Action::Up(held)])
+            .collect();
+        actions.extend([
+            Action::MoveTo(65535, 0),
+            Action::MoveBy(-3, 4),
+            Action::Wheel(-120),
+            Action::HorizontalWheel(120),
+        ]);
+        let message = ToConsole::Input(actions);
+        assert_eq!(round_trip(&message), message);
+        for on in [false, true] {
+            assert_eq!(round_trip(&ToConsole::Capture(on)), ToConsole::Capture(on));
+        }
+    }
+
+    #[test]
+    fn a_full_batch_of_input_fits() {
+        let message = ToConsole::Input(vec![Action::MoveTo(1, 2); ACTIONS_PER_MESSAGE]);
+        assert_eq!(round_trip(&message), message);
+        let message = ToConsole::Input(vec![Action::MoveTo(1, 2); ACTIONS_PER_MESSAGE + 1]);
+        assert!(send(&mut Vec::new(), &message).is_err());
+    }
+
+    #[test]
+    fn other_messages_survive_the_trip() {
+        let message = FromNetwork::Log("ciao".to_owned());
+        assert_eq!(round_trip(&message), message);
+        assert_eq!(
+            round_trip(&FromNetwork::SecureAttention),
+            FromNetwork::SecureAttention
+        );
+        let ToNetwork::Settings {
+            password,
+            certificate,
+            key,
+        } = round_trip(&ToNetwork::Settings {
+            password: "p".to_owned(),
+            certificate: vec![1],
+            key: vec![2, 3],
+        })
+        else {
+            panic!("other message")
+        };
+        assert_eq!(
+            (password.as_str(), certificate, key),
+            ("p", vec![1], vec![2, 3])
+        );
+        assert!(matches!(
+            round_trip(&ToNetwork::Console { read: 5, write: 6 }),
+            ToNetwork::Console { read: 5, write: 6 }
+        ));
+        let FromConsole::Image(frame) = round_trip(&FromConsole::Image(Frame {
+            width: 2,
+            height: 1,
+            pixels: vec![7; 8],
+        })) else {
+            panic!("other message")
+        };
+        assert_eq!(
+            (frame.width, frame.height, frame.pixels),
+            (2, 1, vec![7; 8])
+        );
+    }
+
+    #[test]
+    fn hostile_messages_are_refused() {
+        let receive = |bytes: &[u8]| receive::<ToConsole>(&mut { bytes });
+        // A length above the limit, before any body arrives.
+        assert!(receive(&u32::MAX.to_le_bytes()).is_err());
+        for body in [
+            &[][..],
+            &[9],                // unknown message
+            &[0],                // missing field
+            &[0, 2],             // neither true nor false
+            &[0, 1, 0],          // trailing byte
+            &[1, 9],             // unknown action
+            &[1, 0, 0, 0, 1],    // scan code above one byte
+            &[1, 0, 8, 0, 0],    // unknown button
+            &[1, 0, 3, 32, 0],   // button with a value, found by fuzzing
+            &[1, 2, 0, 0, 0, 0], // half a position
+        ] {
+            let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+            bytes.extend_from_slice(body);
+            assert!(receive(&bytes).is_err(), "{body:?}");
+        }
+    }
+}

@@ -2,7 +2,7 @@
 
 WinRDPd is a proposed open-source native Windows RDP server in Rust. It must work without Microsoft Remote Desktop Services (RDS), TermService or their licensing services. The first goal is a shadow server built on IronRDP.
 
-**Early version, for a lab only.** `winrdpd serve` shares the desktop of the user who runs it with one client. **Whoever logs in with the password it prints can use the keyboard and mouse at once.** It installs no service. [ADR 0001](docs/adr/0001-view-only-shadow-server.md) describes the project and its decisions, and [ADR 0002](docs/adr/0002-viewer-control.md) the control. Independent interactive Windows sessions remain an open research question.
+**Early version, for a lab only.** `winrdpd serve` shares the desktop of the user who runs it with one client. **Whoever logs in with the password it prints can use the keyboard and mouse at once.** `winrdpd install` sets up a service that also shows the login screen and follows the console from one user to the next. [ADR 0001](docs/adr/0001-view-only-shadow-server.md) describes the project and its decisions, and [ADR 0002](docs/adr/0002-viewer-control.md) the control, and [ADR 0003](docs/adr/0003-console-service.md) the service. Independent interactive Windows sessions remain an open research question.
 
 ## Build locally
 
@@ -22,6 +22,26 @@ cargo run --locked --release -- serve
 ```
 
 This listens on **every IPv4 interface**, port 3390, and prints a disposable login. A window shows who is connected and lets you stop. Run it without administrator rights unless the client needs them. Closing it stops the server. Windows Firewall may block other computers until you add a rule.
+
+## Install the service
+
+The service shows the console at any time, also before anybody logs in, on the lock screen and on UAC prompts. Whoever is at the console **gets no sign that a client is connected**.
+
+```powershell
+# As administrator. The same command updates an installed version and keeps its password.
+cargo run --locked --release -- install
+
+# Removes the service, its password and its log.
+cargo run --locked --release -- uninstall
+```
+
+The installer prints the login. It adds no firewall rule, but prints the command for one. Ctrl+Alt+Del needs the Windows policy `SoftwareSASGeneration` for services. Many clients send it with Ctrl+Alt+End. The log is `private\log.txt` in the installation directory, readable only by administrators.
+
+```powershell
+# Checks the installed service. The second one switches the console to the login screen and back.
+cargo test --locked --test service client_sees -- --ignored
+cargo test --locked --test service client_stays -- --ignored
+```
 
 ## Run the experiments
 
@@ -44,7 +64,7 @@ cargo run --locked --example synthetic_server -- --windows-account
 This needs a nightly toolchain and the AddressSanitizer runtime of Visual Studio. The first build takes several minutes.
 
 ```powershell
-# Sends mutated client data to an in-memory server. The other target is post_auth.
+# Sends mutated client data to an in-memory server. The other targets are post_auth and ipc.
 .\fuzz\run.ps1 pre_auth -Seconds 60
 ```
 

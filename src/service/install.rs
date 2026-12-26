@@ -1,0 +1,153 @@
+//! Installs and removes the service. Both need an administrator.
+
+use std::error::Error;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+    OpenServiceW, QueryServiceStatus, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL, SERVICE_RUNNING,
+    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    StartServiceW,
+};
+use windows::core::{HSTRING, Result, w};
+
+use super::NAME;
+use super::files::{self, Secrets};
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Installs the service or updates its program, and starts it.
+pub fn install() -> std::result::Result<Secrets, Box<dyn Error>> {
+    let directory = files::installation()?;
+    let executable = directory.join("winrdpd.exe");
+    let manager = Handle::manager()?;
+    let existing = manager.service()?;
+    if let Some(service) = &existing {
+        service.stop()?;
+    }
+    fs::create_dir_all(&directory)?;
+    let source = std::env::current_exe()?;
+    // The installed program can also repair its own service.
+    if source != executable {
+        retry(|| fs::copy(&source, &executable))?;
+    }
+    let secrets = files::ensure_secrets(&directory)?;
+    let service = match existing {
+        Some(service) => service,
+        None => manager.create(&executable)?,
+    };
+    // SAFETY: the handle is open.
+    unsafe { StartServiceW(service.0, None) }?;
+    service.wait_for(SERVICE_RUNNING)?;
+    Ok(secrets)
+}
+
+/// Removes the service and everything it stored.
+pub fn uninstall() -> std::result::Result<(), Box<dyn Error>> {
+    if let Some(service) = Handle::manager()?.service()? {
+        service.stop()?;
+        // SAFETY: the handle is open.
+        unsafe { DeleteService(service.0) }?;
+    }
+    let directory = files::installation()?;
+    if directory.exists() {
+        retry(|| fs::remove_dir_all(&directory))?;
+    }
+    Ok(())
+}
+
+/// The program of a stopped service stays in use for a moment.
+fn retry<T>(action: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        match action() {
+            Err(_) if start.elapsed() < TIMEOUT => sleep(Duration::from_millis(100)),
+            result => return result,
+        }
+    }
+}
+
+/// An open service or service manager.
+struct Handle(SC_HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and has no other owner.
+        let _ = unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+impl Handle {
+    fn manager() -> Result<Self> {
+        // SAFETY: null names mean the local computer and its default database.
+        unsafe { OpenSCManagerW(None, None, SC_MANAGER_ALL_ACCESS) }.map(Self)
+    }
+
+    fn service(&self) -> Result<Option<Self>> {
+        // SAFETY: the handle is open and the name is terminated.
+        match unsafe { OpenServiceW(self.0, &HSTRING::from(NAME), SERVICE_ALL_ACCESS) } {
+            Ok(service) => Ok(Some(Self(service))),
+            Err(error) if error.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn create(&self, executable: &Path) -> Result<Self> {
+        // Quoted, because Windows would otherwise try C:\Program.exe first.
+        let command = HSTRING::from(format!("\"{}\" service", executable.display()));
+        // SAFETY: the handle is open and every string is terminated. Without an account name the
+        // service runs as SYSTEM.
+        unsafe {
+            CreateServiceW(
+                self.0,
+                &HSTRING::from(NAME),
+                w!("WinRDPd remote desktop server"),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                &command,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .map(Self)
+    }
+
+    fn stop(&self) -> std::result::Result<(), Box<dyn Error>> {
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: the handle is open and the out pointer is a live local.
+        match unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Err(error) if error.code() != ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {
+                Err(error.into())
+            }
+            _ => self.wait_for(SERVICE_STOPPED),
+        }
+    }
+
+    fn wait_for(
+        &self,
+        state: SERVICE_STATUS_CURRENT_STATE,
+    ) -> std::result::Result<(), Box<dyn Error>> {
+        let start = Instant::now();
+        while start.elapsed() < TIMEOUT {
+            let mut status = SERVICE_STATUS::default();
+            // SAFETY: the handle is open and the out pointer is a live local.
+            unsafe { QueryServiceStatus(self.0, &mut status) }?;
+            if status.dwCurrentState == state {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(100));
+        }
+        Err("the service did not change its state in time".into())
+    }
+}

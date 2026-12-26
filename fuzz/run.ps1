@@ -15,7 +15,7 @@ comparison tracing adds none.
 .\run.ps1 pre_auth -Reproduce artifacts\pre_auth\crash-...
 #>
 param(
-    [Parameter(Mandatory)][ValidateSet('pre_auth', 'post_auth')][string]$Target,
+    [Parameter(Mandatory)][ValidateSet('pre_auth', 'post_auth', 'ipc')][string]$Target,
     [int]$Seconds = 60,
     [string]$Reproduce
 )

@@ -97,7 +97,7 @@ The first version asked the local user to accept each connection. The maintainer
 
 The real desktop was viewed with mstsc, by the maintainer, and with FreeRDP 3.34.2, in an unattended run over loopback. The FreeRDP picture was live and had the right content. The maintainer also reached the server from a second virtual machine.
 
-A client on the same machine that covers the whole screen shows a blank picture, because it displays itself. The desktop appears once the client window is smaller. Separately, the first image from DXGI was blank in 8 of 8 measurements, and the next one comes only when the screen changes, so the status window shows a running time.
+A client on the same machine that covers the whole screen shows a blank picture, because it displays itself. The desktop appears once the client window is smaller. Separately, the first image from DXGI was blank in 8 of 8 measurements, and the next one comes only when the screen changes. Every capture therefore starts with a copy made through GDI.
 
 Still to check by hand: a lock during viewing, whether mstsc reconnects by itself after Stop, and long sessions.
 
@@ -115,7 +115,7 @@ Still to check: mstsc and FreeRDP as clients, other keyboard layouts, the wheel 
 
 Today the server shares only the desktop of the user who starts it. The goal is a service that shows the login screen, and then the desktop of whichever user logs in at the console, without TermService. The maintainer wants both ways to log in: Windows credentials sent in advance through NLA, and without NLA by typing them on the login screen.
 
-`examples/console_probe` is a local experiment without a network listener. A service runs as SYSTEM in session 0 and starts a helper in the console session. First run, with TermService stopped:
+The experiment `console_probe`, in commit `fbfa8f9`, had no network listener. The service has replaced it. A service runs as SYSTEM in session 0 and starts a helper in the console session. First run, with TermService stopped:
 
 - The helper captured the normal desktop.
 - After a lock it followed the change to the `Winlogon` desktop and captured the lock screen at full size. The first attempt failed with "the keyed mutex was abandoned", and the next one worked.
@@ -131,6 +131,22 @@ Second run, with a temporary unprivileged account:
 TermService stayed stopped throughout. The account and its profile were removed.
 
 **So the answer is yes, for one visible user at a time.** [ADR 0003](adr/0003-console-service.md) proposes the design. Not covered: several runs, a restart of the computer, a login when no user is logged in at all, domain accounts, other Windows versions.
+
+### M8. Service
+
+`winrdpd install` sets up the service of [ADR 0003](adr/0003-console-service.md), step 1. On the test machine on 2026-12-26, with TermService stopped and an IronRDP client over loopback:
+
+- The desktop arrived after a login of 0.4 seconds.
+- Ctrl+Alt+Del showed the secure desktop, and Escape returned to the normal one.
+- The console changed to the login screen of a new session and back, with `tsdiscon` and `tscon`. The client stayed connected and saw both.
+- After the console helper and then the network process were killed, the service started both again within about five seconds.
+- The network process ran as LOCAL SERVICE with low integrity and only the privilege `SeChangeNotifyPrivilege`.
+- The client followed a change of the resolution and back.
+- An update kept the password and the certificate, and the removal left nothing behind.
+
+`tests/service.rs` repeats the parts about the desktop, Ctrl+Alt+Del, the login screen and the resolution.
+
+Still to check: mstsc as a client, a restart of the computer, typing a password on the login screen, UAC prompts, long sessions.
 
 ## Research
 

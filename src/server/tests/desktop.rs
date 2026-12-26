@@ -87,7 +87,15 @@ async fn viewer_clicks_and_types_on_the_real_desktop() {
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let control = Control::new(input::send);
-    let mut server = build(address, password.clone(), sender, screen, control).unwrap();
+    let mut server = build(
+        address,
+        password.clone(),
+        Identity::new().unwrap(),
+        sender,
+        screen,
+        control,
+    )
+    .unwrap();
     let handle = server.rdp.handle().clone();
     let client = async {
         let address = handle.local_addr().await.unwrap().unwrap();

@@ -1,17 +1,25 @@
-//! RDP server for the desktop of the user who runs it.
+//! RDP server for the console of this computer.
 //!
-//! The window lives on the main thread and owns every permission. The server runs on its
-//! own thread and can only ask. Dropping a permission ends the viewing, so any failure of
-//! the window thread fails closed.
+//! `serve` shares the desktop of the user who runs it. Its window lives on the main thread and
+//! owns every permission, so any failure of that thread fails closed. `install` sets up a service
+//! that also works before anybody logged in.
 
 mod capture;
+mod console;
 mod input;
+mod ipc;
+mod log;
+mod network;
 mod server;
+mod service;
 mod viewing;
 mod window;
 
 use std::error::Error;
+use std::fs::File;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::os::windows::io::AsHandle as _;
 use std::sync::mpsc;
 use std::thread;
 
@@ -28,16 +36,65 @@ fn main() -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         Some("serve") => serve(),
-        Some(_) => Err("usage: winrdpd [serve]".into()),
+        Some("install") => {
+            let secrets = service::install::install()?;
+            print_login(&secrets.password);
+            // Opening the firewall is a decision of the administrator.
+            println!(
+                "\nTo let other computers in:\nnetsh advfirewall firewall add rule name=WinRDPd dir=in action=allow protocol=TCP localport={}",
+                ADDRESS.port()
+            );
+            Ok(())
+        }
+        Some("uninstall") => service::install::uninstall(),
+        // The remaining ones are only for the service manager and the service.
+        Some("service") => {
+            log_to_file()?;
+            Ok(service::dispatch()?)
+        }
+        Some("console") => {
+            log_to_file()?;
+            console::run()
+        }
+        Some("network") => {
+            log_panics();
+            network::run(ADDRESS).inspect_err(|error| log::log(&format!("ended: {error}")))
+        }
+        Some(_) => Err("usage: winrdpd [serve | install | uninstall]".into()),
     }
+}
+
+fn print_login(password: &str) {
+    println!("address:  {ADDRESS}");
+    println!("username: {}", server::USERNAME);
+    // The operator needs this value to log in. It is random and protects no Windows account.
+    println!("password: {password}");
+}
+
+fn log_to_file() -> io::Result<()> {
+    let path = service::files::log_file(&service::files::own_directory()?);
+    log::set_sink(log::file_sink(path));
+    log_panics();
+    Ok(())
+}
+
+/// A process of the service has no console. The message is left out, because it may hold data.
+fn log_panics() {
+    std::panic::set_hook(Box::new(|panic| {
+        log::log(&format!("panic at {:?}", panic.location()));
+    }));
+}
+
+/// The pipes that connect a process of the service to the others.
+fn standard_pipes() -> io::Result<(File, File)> {
+    let input = io::stdin().as_handle().try_clone_to_owned()?;
+    let output = io::stdout().as_handle().try_clone_to_owned()?;
+    Ok((input.into(), output.into()))
 }
 
 fn serve() -> Result<(), Box<dyn Error>> {
     let password = server::disposable_password()?;
-    println!("address:  {ADDRESS}");
-    println!("username: {}", server::USERNAME);
-    // The operator needs this value to log in. It is random and dies with the process.
-    println!("password: {password}");
+    print_login(&password);
 
     let (requests, incoming) = mpsc::channel();
     let server = thread::spawn(move || server::run(ADDRESS, password, requests));

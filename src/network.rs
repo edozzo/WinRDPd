@@ -1,0 +1,309 @@
+//! The network process of the service: the RDP server without any access to the desktop.
+//!
+//! It runs with few rights, because it reads bytes from strangers. Images come from the console
+//! helper and input goes there. The helper changes with the console session, clients stay.
+
+#![allow(unsafe_code, reason = "handles arrive as numbers from the service")]
+
+use std::error::Error;
+use std::fs::File;
+use std::net::SocketAddr;
+use std::os::windows::io::{FromRawHandle as _, RawHandle};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as sync_mpsc};
+use std::thread;
+use std::time::Instant;
+
+use tokio::sync::mpsc;
+
+use crate::capture::Frame;
+use crate::input::{Action, Control, Held};
+use crate::ipc::{self, ACTIONS_PER_MESSAGE, FromConsole, FromNetwork, ToConsole, ToNetwork};
+use crate::log::set_sink;
+use crate::server::{self, Identity, Screen};
+use crate::viewing::{Request, Viewing};
+
+/// Used until the first helper reports the real size. A later image corrects it.
+const FALLBACK_SIZE: (u32, u32) = (1024, 768);
+/// In bytes. Well below the limit of a message.
+const LOG_LIMIT: usize = 2000;
+
+pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
+    let (mut input, output) = crate::standard_pipes()?;
+    let output = Arc::new(Mutex::new(output));
+    set_sink({
+        let output = Arc::clone(&output);
+        move |message| tell_service(&output, &FromNetwork::Log(shortened(message)))
+    });
+    let ToNetwork::Settings {
+        password,
+        certificate,
+        key,
+    } = ipc::receive(&mut input)?
+    else {
+        return Err("the service sent no settings".into());
+    };
+
+    let console = Console::default();
+    thread::spawn({
+        let console = console.clone();
+        move || {
+            // An error means that the service ended.
+            while let Ok(ToNetwork::Console { read, write }) = ipc::receive(&mut input) {
+                // SAFETY: the service duplicated both handles into this process for this message
+                // only, so each gets its single owner here.
+                let (read, write) = unsafe { (adopt(read), adopt(write)) };
+                console.attach(read, write);
+            }
+            std::process::exit(0);
+        }
+    });
+
+    let (requests, incoming) = sync_mpsc::channel();
+    thread::spawn(move || admit(&incoming));
+    let screen = Screen {
+        size: {
+            let console = console.clone();
+            move || Ok(console.state().size.unwrap_or(FALLBACK_SIZE))
+        },
+        capture: {
+            let console = console.clone();
+            move || console.capture()
+        },
+    };
+    let mut attention = SecureAttention::default();
+    let control = Control::new(move |actions| {
+        if attention.pressed(actions) {
+            tell_service(&output, &FromNetwork::SecureAttention);
+        }
+        for actions in actions.chunks(ACTIONS_PER_MESSAGE) {
+            console.tell(&ToConsole::Input(actions.to_vec()));
+        }
+    });
+    let identity = Identity { certificate, key };
+    Ok(server::run_with(
+        address, password, identity, requests, screen, control,
+    )?)
+}
+
+/// # Safety
+///
+/// The number must be an open file handle that nothing else owns.
+unsafe fn adopt(handle: u64) -> File {
+    // SAFETY: the caller guarantees it.
+    unsafe { File::from_raw_handle(handle as usize as RawHandle) }
+}
+
+fn tell_service(output: &Mutex<File>, message: &FromNetwork) {
+    let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
+    // Without the service this process is about to end.
+    let _ = ipc::send(&mut *output, message);
+}
+
+fn shortened(message: &str) -> String {
+    message[..message.floor_char_boundary(LOG_LIMIT)].to_owned()
+}
+
+/// Admits everybody who logged in. Unlike the program that a user starts, the service must work
+/// while nobody is there to be asked.
+fn admit(incoming: &sync_mpsc::Receiver<Request>) {
+    let mut viewing = Viewing::new();
+    while let Ok(request) = incoming.recv() {
+        viewing.start(request, Instant::now());
+    }
+}
+
+/// The current console helper. Clones share it.
+#[derive(Clone, Default)]
+struct Console(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    size: Option<(u32, u32)>,
+    input: Option<File>,
+    /// Where images go while a client watches.
+    viewer: Option<mpsc::Sender<Frame>>,
+}
+
+impl Console {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn attach(&self, mut images: File, input: File) {
+        let mut state = self.state();
+        state.input = Some(input);
+        if state
+            .viewer
+            .as_ref()
+            .is_some_and(|viewer| !viewer.is_closed())
+        {
+            state.tell(&ToConsole::Capture(true));
+        }
+        drop(state);
+        let console = self.clone();
+        // Ends with its helper.
+        thread::spawn(move || {
+            while let Ok(message) = ipc::receive(&mut images) {
+                match message {
+                    FromConsole::Size(width, height) => {
+                        console.state().size = Some((width, height))
+                    }
+                    FromConsole::Image(frame) => console.show(frame),
+                }
+            }
+        });
+    }
+
+    /// Waits while the viewer is busy, which slows down the helper instead of filling memory.
+    fn show(&self, frame: Frame) {
+        // Not in the condition below, which would hold the lock while waiting.
+        let viewer = self.state().viewer.clone();
+        if let Some(viewer) = viewer
+            && viewer.blocking_send(frame).is_ok()
+        {
+            return;
+        }
+        let mut state = self.state();
+        // A new viewer may have arrived in the meantime.
+        if state.viewer.as_ref().is_none_or(mpsc::Sender::is_closed) {
+            state.viewer = None;
+            state.tell(&ToConsole::Capture(false));
+        }
+    }
+
+    fn capture(&self) -> mpsc::Receiver<Frame> {
+        let (viewer, frames) = mpsc::channel(1);
+        let mut state = self.state();
+        state.viewer = Some(viewer);
+        state.tell(&ToConsole::Capture(true));
+        frames
+    }
+
+    fn tell(&self, message: &ToConsole) {
+        self.state().tell(message);
+    }
+}
+
+impl State {
+    fn tell(&mut self, message: &ToConsole) {
+        if let Some(input) = &mut self.input
+            && ipc::send(input, message).is_err()
+        {
+            // The helper ended, and the service is about to send another one.
+            self.input = None;
+        }
+    }
+}
+
+/// Recognizes Ctrl+Alt+Del, which Windows accepts from no program but a service.
+#[derive(Default)]
+struct SecureAttention {
+    control: bool,
+    alt: bool,
+}
+
+impl SecureAttention {
+    fn pressed(&mut self, actions: &[Action]) -> bool {
+        let mut pressed = false;
+        for action in actions {
+            let (held, down) = match action {
+                Action::Down(held) => (held, true),
+                Action::Up(held) => (held, false),
+                _ => continue,
+            };
+            // Either side of the keyboard counts, and so does the numeric keypad.
+            match held {
+                Held::Key { code: 0x1D, .. } => self.control = down,
+                Held::Key { code: 0x38, .. } => self.alt = down,
+                Held::Key { code: 0x53, .. } => pressed |= down && self.control && self.alt,
+                _ => {}
+            }
+        }
+        pressed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::pipe;
+    use std::os::windows::io::OwnedHandle;
+
+    use super::*;
+
+    fn key(code: u8) -> Held {
+        Held::Key {
+            code,
+            extended: false,
+        }
+    }
+
+    #[test]
+    fn only_the_complete_sequence_calls_for_attention() {
+        let mut attention = SecureAttention::default();
+        let (control, alt, delete) = (key(0x1D), key(0x38), key(0x53));
+        assert!(!attention.pressed(&[Action::Down(delete), Action::Up(delete)]));
+        assert!(!attention.pressed(&[Action::Down(control), Action::Down(delete)]));
+        assert!(attention.pressed(&[Action::Down(alt), Action::Down(delete)]));
+        assert!(!attention.pressed(&[Action::Up(delete), Action::Up(alt)]));
+        assert!(!attention.pressed(&[Action::Down(delete)]));
+    }
+
+    #[test]
+    fn long_messages_are_cut_between_characters() {
+        let message = "è".repeat(LOG_LIMIT);
+        assert_eq!(shortened(&message).len(), LOG_LIMIT);
+        assert_eq!(shortened(&format!("a{message}")).len(), LOG_LIMIT - 1);
+        assert_eq!(shortened("a"), "a");
+    }
+
+    /// The far ends of the pipes, as a helper sees them.
+    fn helper(console: &Console) -> (File, File) {
+        let (images, helper_output) = pipe().unwrap();
+        let (helper_input, input) = pipe().unwrap();
+        console.attach(
+            OwnedHandle::from(images).into(),
+            OwnedHandle::from(input).into(),
+        );
+        (
+            OwnedHandle::from(helper_input).into(),
+            OwnedHandle::from(helper_output).into(),
+        )
+    }
+
+    fn image(value: u8) -> FromConsole {
+        FromConsole::Image(Frame {
+            width: 1,
+            height: 1,
+            pixels: vec![value; 4],
+        })
+    }
+
+    #[test]
+    fn viewer_stays_when_the_helper_changes_and_leaving_stops_the_capture() {
+        let console = Console::default();
+        let (mut input, mut output) = helper(&console);
+        let mut frames = console.capture();
+        assert_eq!(
+            ipc::receive::<ToConsole>(&mut input).unwrap(),
+            ToConsole::Capture(true)
+        );
+        ipc::send(&mut output, &image(1)).unwrap();
+        assert_eq!(frames.blocking_recv().unwrap().pixels, [1; 4]);
+
+        drop((input, output));
+        let (mut input, mut output) = helper(&console);
+        assert_eq!(
+            ipc::receive::<ToConsole>(&mut input).unwrap(),
+            ToConsole::Capture(true)
+        );
+        ipc::send(&mut output, &image(2)).unwrap();
+        assert_eq!(frames.blocking_recv().unwrap().pixels, [2; 4]);
+
+        drop(frames);
+        ipc::send(&mut output, &image(3)).unwrap();
+        assert_eq!(
+            ipc::receive::<ToConsole>(&mut input).unwrap(),
+            ToConsole::Capture(false)
+        );
+    }
+}

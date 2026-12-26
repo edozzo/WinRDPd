@@ -5,6 +5,7 @@
     reason = "Direct3D and DXGI are only reachable through FFI"
 )]
 
+use std::cell::Cell;
 use std::thread;
 use std::time::Duration;
 
@@ -23,15 +24,21 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::Win32::Graphics::Gdi::{
+    BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
+    DEVMODEW, DIB_RGB_COLORS, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    GetDC, GetDIBits, HBITMAP, HDC, ReleaseDC, SRCCOPY, SelectObject,
+};
 use windows::core::{Error, Interface, Result};
+
+use crate::log::log;
 
 pub const BYTES_PER_PIXEL: usize = 4;
 
 /// Also bounds how long a capture outlives its viewer.
 const FRAME_TIMEOUT_MS: u32 = 250;
 /// At most 20 images per second, to leave the processor to the local user.
-const FRAME_INTERVAL: Duration = Duration::from_millis(50);
+pub const FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Blue, green, red and an unused byte for each pixel, without padding between rows.
 pub struct Frame {
@@ -52,6 +59,96 @@ pub fn display_size() -> Result<(u32, u32)> {
     Ok((mode.dmPelsWidth, mode.dmPelsHeight))
 }
 
+/// Copies the primary display once, through GDI.
+///
+/// Desktop duplication delivers nothing until the screen changes, so a still screen needs this.
+pub fn snapshot() -> Result<Frame> {
+    let (width, height) = display_size()?;
+    // SAFETY: no window means the whole screen. The result is checked below.
+    let screen = unsafe { GetDC(None) };
+    if screen.is_invalid() {
+        return Err(Error::from_thread());
+    }
+    // SAFETY: the device context is valid. Failures give null handles, which copy() reports.
+    let (memory, bitmap) = unsafe {
+        (
+            CreateCompatibleDC(Some(screen)),
+            CreateCompatibleBitmap(screen, width as i32, height as i32),
+        )
+    };
+    let frame = copy(screen, memory, bitmap, width, height);
+    // SAFETY: these are the only uses of the handles after copy() returned, which left no
+    // object selected. Null handles are refused without harm.
+    unsafe {
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+    }
+    frame
+}
+
+fn copy(screen: HDC, memory: HDC, bitmap: HBITMAP, width: u32, height: u32) -> Result<Frame> {
+    // SAFETY: the handles are valid or null, and the call fails for null ones.
+    let previous = unsafe { SelectObject(memory, bitmap.into()) };
+    if previous.is_invalid() {
+        return Err(Error::from_thread());
+    }
+    let (columns, rows) = (width as i32, height as i32);
+    // SAFETY: both device contexts are valid.
+    let copied = unsafe {
+        let copied = BitBlt(
+            memory,
+            0,
+            0,
+            columns,
+            rows,
+            Some(screen),
+            0,
+            0,
+            SRCCOPY | CAPTUREBLT,
+        );
+        SelectObject(memory, previous);
+        copied
+    };
+    copied?;
+
+    let length = mapped_len(width, height, width.saturating_mul(BYTES_PER_PIXEL as u32));
+    let mut pixels = vec![0; length.ok_or_else(Error::empty)?];
+    let mut format = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: columns,
+            // Negative means that the first row is the top one.
+            biHeight: -rows,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: the bitmap is not selected any more. The buffer holds `rows` rows of 32 bit
+    // pixels, which need no padding.
+    let read = unsafe {
+        GetDIBits(
+            memory,
+            bitmap,
+            0,
+            height,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut format,
+            DIB_RGB_COLORS,
+        )
+    };
+    if read != rows {
+        return Err(Error::from_thread());
+    }
+    Ok(Frame {
+        width,
+        height,
+        pixels,
+    })
+}
+
 /// Captures on a new thread until the receiver is dropped or Windows refuses.
 ///
 /// Windows withdraws access on lock, on the secure desktop and on display changes. All of
@@ -61,7 +158,7 @@ pub fn start() -> mpsc::Receiver<Frame> {
     let (frames, receiver) = mpsc::channel(1);
     thread::spawn(move || {
         if let Err(error) = capture_until_closed(&frames) {
-            println!("capture ended: {error}");
+            log(&format!("capture ended: {error}"));
         }
     });
     receiver
@@ -69,9 +166,10 @@ pub fn start() -> mpsc::Receiver<Frame> {
 
 fn capture_until_closed(frames: &mpsc::Sender<Frame>) -> Result<()> {
     let duplicator = Duplicator::primary()?;
+    // An error means that the viewer left, which the loop condition detects.
+    let _ = frames.blocking_send(snapshot()?);
     while !frames.is_closed() {
         if let Some(frame) = duplicator.next_frame()? {
-            // An error means that the viewer left, which the loop condition detects.
             let _ = frames.blocking_send(frame);
             thread::sleep(FRAME_INTERVAL);
         }
@@ -83,6 +181,8 @@ pub struct Duplicator {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
+    /// Until the first image, which Windows may deliver blank.
+    is_new: Cell<bool>,
 }
 
 impl Duplicator {
@@ -106,6 +206,7 @@ impl Duplicator {
             device,
             context,
             duplication,
+            is_new: Cell::new(true),
         })
     }
 
@@ -135,7 +236,10 @@ impl Duplicator {
         let released = unsafe { self.duplication.ReleaseFrame() };
         let frame = frame?;
         released?;
-        Ok(frame)
+        match frame {
+            Some(frame) if self.is_new.replace(false) && is_uniform(&frame) => snapshot().map(Some),
+            frame => Ok(frame),
+        }
     }
 
     fn read(&self, resource: &IDXGIResource) -> Result<Frame> {
@@ -187,6 +291,12 @@ impl Duplicator {
             pixels: pixels.ok_or_else(Error::empty)?,
         })
     }
+}
+
+fn is_uniform(frame: &Frame) -> bool {
+    let mut pixels = frame.pixels.chunks(BYTES_PER_PIXEL);
+    let first = pixels.next();
+    pixels.all(|pixel| Some(pixel) == first)
 }
 
 fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext)> {

@@ -1,6 +1,6 @@
 # Threat model
 
-Status — draft for human review, 2026-12-26. Scope: the shadow server of [ADR 0001](adr/0001-view-only-shadow-server.md) and [ADR 0002](adr/0002-viewer-control.md). Revise this page before each milestone that adds a capability.
+Status — draft for human review, 2026-12-26. Scope: the shadow server of [ADR 0001](adr/0001-view-only-shadow-server.md), [ADR 0002](adr/0002-viewer-control.md) and the service of [ADR 0003](adr/0003-console-service.md). Revise this page before each milestone that adds a capability.
 
 ## Assets
 
@@ -18,6 +18,7 @@ Status — draft for human review, 2026-12-26. Scope: the shadow server of [ADR 
 2. **Authenticated account to authorized viewer.** A valid Windows account is not permission to view this desktop.
 3. **Viewer to local user.** The password decides who may view and control. The user at the desktop sees who is connected and can stop it at any time.
 4. **Server process to Windows.** The process runs as the user whose desktop it shows, without elevation. The secure desktop stays out of reach.
+5. **Network process to the rest of the service.** The process that reads network data has few rights. The service and the console helper run as SYSTEM and treat its messages as hostile. A client of the service reaches the login screen, UAC prompts and whichever user is at the console.
 
 An administrator, or malware already running as the user, is out of scope: both can read the desktop without WinRDPd.
 
@@ -26,9 +27,11 @@ An administrator, or malware already running as the user, is out of scope: both 
 | Threat | Control | State |
 | --- | --- | --- |
 | Unauthenticated access or downgrade | Require NLA. Refuse TLS-only and standard RDP security. | Tested in the synthetic server |
-| Exposure to a network | `winrdpd serve` listens on every IPv4 interface by [decision](adr/0001-view-only-shadow-server.md#decisions), and only on an explicit command. NLA with a random password protects the desktop. | Accepted for the dedicated virtual machine |
+| Exposure to a network | `winrdpd serve` listens on every IPv4 interface by [decision](adr/0001-view-only-shadow-server.md#decisions), and only on an explicit command. The service does so permanently. NLA with a random password protects the desktop. | Accepted for the dedicated virtual machine |
 | Viewing unnoticed | An always visible window shows who is viewing. End on stop, lock or loss of the desktop. By [decision](adr/0001-view-only-shadow-server.md#why-there-is-no-question) nobody has to accept a viewer. | Tested in `winrdpd` with a fake screen |
-| Impersonated server | The certificate is self-signed and new at each start, so clients cannot verify it. Use a disposable password, which is worthless elsewhere. | Accepted until the certificate is persistent |
+| Viewing unnoticed through the service | None yet: the service shows no sign on the desktop. | Accepted for the dedicated virtual machine |
+| Bug in the network code | It runs as LOCAL SERVICE without privileges, with low integrity and without child processes. It can still do what a client can. | Checked on the installed service, `ipc` fuzz target for its messages |
+| Theft of the service password | It is stored in plain text in a directory that only administrators and SYSTEM can read. It protects no Windows account. | Permissions checked || Impersonated server | `winrdpd serve` creates a self-signed certificate at each start, so clients cannot verify it. The service keeps one, which a client can remember. Its key is readable only by administrators. | First use is unverified |
 | Valid but unauthorized account | Authorize by SID, deny by default. | Tested in the synthetic server |
 | Forged delegated identity | See below. | Tested in the synthetic server |
 | Session takeover | Use `ConnectionPolicy::Reject`. The upstream default with NLA is `Preempt`. | Tested in the synthetic server |
@@ -49,6 +52,6 @@ An allowlist must never trust the delegated name. `SingleAccountPolicy` validate
 
 ## Open questions
 
-- Where a persistent TLS key should live, and how clients learn to trust its certificate.
+- How clients learn to trust the certificate of the server.
 - When to ask the local user again, for computers used by other people.
 - Which events an audit log needs, and who may read it.

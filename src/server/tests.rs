@@ -73,15 +73,27 @@ impl Lab {
     }
 }
 
+fn picture((width, height): (u32, u32)) -> Frame {
+    Frame {
+        width,
+        height,
+        pixels: COLOR.repeat((width * height) as usize),
+    }
+}
+
 /// Reads until the picture arrives, and checks its color and size.
 async fn see_picture(client: &mut Client) {
+    see_picture_of(client, SIZE).await;
+}
+
+async fn see_picture_of(client: &mut Client, expected: (u32, u32)) {
     loop {
         client.read().await.expect("disconnected before a picture");
         let pixel = &client.image.data()[..3];
         // Red, green, blue. The client may use a lower color depth.
         if pixel[2] > 240 && pixel[1] < 16 && pixel[0].abs_diff(128) < 16 {
             let size = (client.image.width(), client.image.height());
-            assert_eq!((u32::from(size.0), u32::from(size.1)), SIZE);
+            assert_eq!((u32::from(size.0), u32::from(size.1)), expected);
             return;
         }
     }
@@ -109,12 +121,7 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
             move || {
                 captures.fetch_add(1, Ordering::Relaxed);
                 let (sender, receiver) = mpsc::channel(1);
-                let frame = Frame {
-                    width: SIZE.0,
-                    height: SIZE.1,
-                    pixels: COLOR.repeat((SIZE.0 * SIZE.1) as usize),
-                };
-                assert!(sender.try_send(frame).is_ok());
+                assert!(sender.try_send(picture(SIZE)).is_ok());
                 *frames.lock().unwrap() = Some(sender);
                 receiver
             }
@@ -124,7 +131,15 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
     let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = Arc::clone(&actions);
     let control = Control::new(move |new| log.lock().unwrap().extend_from_slice(new));
-    let mut server = build(address, password.clone(), sender, screen, control).unwrap();
+    let mut server = build(
+        address,
+        password.clone(),
+        Identity::new().unwrap(),
+        sender,
+        screen,
+        control,
+    )
+    .unwrap();
     let handle = server.rdp.handle().clone();
     let client = async {
         scenario(Lab {
@@ -274,17 +289,54 @@ async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
         pixels: COLOR.to_vec(),
     };
     assert!(sender.try_send(frame).is_ok());
+    let size = checked_size((1, 1)).unwrap();
+    let control = Control::new(|_| {});
     let mut updates = Updates {
-        input: None,
-        permission,
-        size: checked_size((1, 1)).unwrap(),
+        live: Some(Live {
+            input: control.begin(permission.clone(), size),
+            permission,
+            size,
+            frames: Some(frames),
+            waiting: None,
+        }),
         capture: || unreachable!("already capturing"),
-        frames: Some(frames),
         disconnect: None,
-        ended: false,
+        resized: Resized::default(),
     };
     viewing.stop();
     assert!(updates.next_update().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn session_survives_a_change_of_the_display_size() {
+    with_server(async |lab| {
+        let mut client = lab.connect().await;
+        let mut viewing = lab.admit().await;
+        see_picture(&mut client).await;
+        for size in [(1280, 960), (640, 480)] {
+            let frames = lab.frames.lock().unwrap().clone().unwrap();
+            assert!(frames.try_send(picture(size)).is_ok());
+            see_picture_of(&mut client, size).await;
+        }
+        assert_eq!(lab.captures(), 1);
+        assert!(
+            lab.requests.try_recv().is_err(),
+            "the viewer was asked again"
+        );
+
+        // Input still works, and positions follow the new size.
+        send(&mut client, &[left_button(320, 240, true)]).await;
+        while lab.actions.lock().unwrap().len() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            *lab.actions.lock().unwrap(),
+            [Action::MoveTo(32819, 32836), Action::Down(Held::Left)]
+        );
+        viewing.stop();
+        wait_for_disconnect(&mut client).await;
+    })
+    .await;
 }
 
 #[tokio::test]
