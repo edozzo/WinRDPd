@@ -22,9 +22,10 @@ mod client;
 
 use client::Client;
 
+use crate::account::{Sid, verify};
 use crate::display::{BIT_WIDTH, COUNTER_BITS, COUNTER_TOP, HEIGHT, WIDTH};
 use crate::server::{self, Authentication, NEGOTIATION_TIMEOUT, USERNAME};
-use crate::windows_auth::{Sid, SingleAccountPolicy};
+use crate::windows_auth::SingleAccountPolicy;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECTS: usize = 10;
@@ -323,11 +324,12 @@ mod windows_accounts {
         }
 
         fn sid(&self) -> Sid {
-            Sid::of_verified_account(&ServerCredentials {
+            verify(&ServerCredentials {
                 username: self.username.clone(),
                 password: self.password.clone(),
                 domain: None,
             })
+            .and_then(|account| account.sid())
             .unwrap()
         }
     }

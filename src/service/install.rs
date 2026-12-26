@@ -18,14 +18,18 @@ use windows::Win32::System::Services::{
 use windows::core::{HSTRING, Result, w};
 
 use super::NAME;
-use super::files::{self, Secrets};
+use super::files;
+use super::registration;
 
+/// Must lie next to the program that installs.
+const LIBRARY: &str = "winrdpd_login.dll";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Installs the service or updates its program, and starts it.
-pub fn install() -> std::result::Result<Secrets, Box<dyn Error>> {
+pub fn install() -> std::result::Result<(), Box<dyn Error>> {
     let directory = files::installation()?;
     let executable = directory.join("winrdpd.exe");
+    let library = directory.join(LIBRARY);
     let manager = Handle::manager()?;
     let existing = manager.service()?;
     if let Some(service) = &existing {
@@ -36,8 +40,16 @@ pub fn install() -> std::result::Result<Secrets, Box<dyn Error>> {
     // The installed program can also repair its own service.
     if source != executable {
         retry(|| fs::copy(&source, &executable))?;
+        // A login screen may still use the old library. A file in use can only be renamed.
+        let old = library.with_extension("old");
+        if library.exists() && fs::remove_file(&library).is_err() {
+            let _ = fs::remove_file(&old);
+            fs::rename(&library, &old)?;
+        }
+        fs::copy(source.with_file_name(LIBRARY), &library)?;
     }
-    let secrets = files::ensure_secrets(&directory)?;
+    files::ensure_identity(&directory)?;
+    registration::add(&library)?;
     let service = match existing {
         Some(service) => service,
         None => manager.create(&executable)?,
@@ -45,7 +57,7 @@ pub fn install() -> std::result::Result<Secrets, Box<dyn Error>> {
     // SAFETY: the handle is open.
     unsafe { StartServiceW(service.0, None) }?;
     service.wait_for(SERVICE_RUNNING)?;
-    Ok(secrets)
+    Ok(())
 }
 
 /// Removes the service and everything it stored.
@@ -55,6 +67,7 @@ pub fn uninstall() -> std::result::Result<(), Box<dyn Error>> {
         // SAFETY: the handle is open.
         unsafe { DeleteService(service.0) }?;
     }
+    registration::remove()?;
     let directory = files::installation()?;
     if directory.exists() {
         retry(|| fs::remove_dir_all(&directory))?;

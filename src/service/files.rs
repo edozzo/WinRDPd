@@ -1,7 +1,7 @@
 //! What the service keeps on disk.
 //!
-//! Everything lives below Program Files, where only administrators can write. The secrets are in
-//! a directory of their own, which other users cannot even read.
+//! Everything lives below Program Files, where only administrators can write. The TLS key and
+//! the log are in a directory of their own, which other users cannot even read.
 
 use std::error::Error;
 use std::fs;
@@ -14,15 +14,10 @@ use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKno
 use windows::core::HSTRING;
 
 use super::security::with_rules;
-use crate::server::{Identity, disposable_password};
+use crate::server::Identity;
 
 /// Full access for SYSTEM and administrators, inherited by the files, and nothing from above.
 const PRIVATE: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
-
-pub struct Secrets {
-    pub password: String,
-    pub identity: Identity,
-}
 
 /// Where the service is installed. The environment is not asked, because a user can change it.
 pub fn installation() -> windows::core::Result<PathBuf> {
@@ -45,35 +40,28 @@ pub fn log_file(directory: &Path) -> PathBuf {
     directory.join("private").join("log.txt")
 }
 
-pub fn read_secrets(directory: &Path) -> io::Result<Secrets> {
+pub fn read_identity(directory: &Path) -> io::Result<Identity> {
     let directory = directory.join("private");
-    Ok(Secrets {
-        password: fs::read_to_string(directory.join("password.txt"))?,
-        identity: Identity {
-            certificate: fs::read(directory.join("certificate.der"))?,
-            key: fs::read(directory.join("key.der"))?,
-        },
+    Ok(Identity {
+        certificate: fs::read(directory.join("certificate.der"))?,
+        key: fs::read(directory.join("key.der"))?,
     })
 }
 
-/// Returns the existing secrets, or creates them, so that an update changes nothing for clients.
-pub fn ensure_secrets(directory: &Path) -> Result<Secrets, Box<dyn Error>> {
+/// Creates the certificate, unless there is one, so that an update changes nothing for clients.
+pub fn ensure_identity(directory: &Path) -> Result<(), Box<dyn Error>> {
     let private = directory.join("private");
     if private.exists() {
-        return Ok(read_secrets(directory)?);
+        // Earlier versions had a password of their own.
+        let _ = fs::remove_file(private.join("password.txt"));
+        read_identity(directory)?;
+        return Ok(());
     }
-    let secrets = Secrets {
-        password: disposable_password()?,
-        identity: Identity::new()?,
-    };
+    let identity = Identity::new()?;
     create_private_directory(&private)?;
-    fs::write(private.join("password.txt"), &secrets.password)?;
-    fs::write(
-        private.join("certificate.der"),
-        &secrets.identity.certificate,
-    )?;
-    fs::write(private.join("key.der"), &secrets.identity.key)?;
-    Ok(secrets)
+    fs::write(private.join("certificate.der"), &identity.certificate)?;
+    fs::write(private.join("key.der"), &identity.key)?;
+    Ok(())
 }
 
 /// The access rules apply from the first moment, so that nobody can open a file in between.

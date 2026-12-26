@@ -25,22 +25,22 @@ This listens on **every IPv4 interface**, port 3390, and prints a disposable log
 
 ## Install the service
 
-The service shows the console at any time, also before anybody logs in, on the lock screen and on UAC prompts. Whoever is at the console **gets no sign that a client is connected**.
+Log in from any RDP client with a Windows account that is an administrator or a member of Remote Desktop Users. The service brings that user to the console: it reconnects to the existing session, unlocks it, or logs the user in. Whoever used the console before keeps the session, with all programs, in the background. Whoever sits at the console **gets no sign that a client is connected**.
 
 ```powershell
-# As administrator. The same command updates an installed version and keeps its password.
+# As administrator. The same command updates an installed version and keeps its certificate.
 cargo run --locked --release -- install
 
-# Removes the service, its password and its log.
+# Removes the service, its certificate and its log.
 cargo run --locked --release -- uninstall
 ```
 
-The installer prints the login. It adds no firewall rule, but prints the command for one. Ctrl+Alt+Del needs the Windows policy `SoftwareSASGeneration` for services. Many clients send it with Ctrl+Alt+End. The log is `private\log.txt` in the installation directory, readable only by administrators.
+The installer needs `winrdpd.exe` and `winrdpd_login.dll` in the same directory. Windows loads the library into the login screen. The installer adds no firewall rule, but prints the command for one. Unlocking, logging in and Ctrl+Alt+Del need the Windows policy `SoftwareSASGeneration` for services. Many clients send it with Ctrl+Alt+End. The log is `private\log.txt` in the installation directory, readable only by administrators.
 
 ```powershell
-# Checks the installed service. The second one switches the console to the login screen and back.
+# Checks the installed service with an account of your choice.
+$env:WINRDPD_USER = "..."; $env:WINRDPD_PASSWORD = "..."
 cargo test --locked --test service client_sees -- --ignored
-cargo test --locked --test service client_stays -- --ignored
 ```
 
 ## Run the experiments

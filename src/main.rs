@@ -4,8 +4,12 @@
 //! owns every permission, so any failure of that thread fails closed. `install` sets up a service
 //! that also works before anybody logged in.
 
+mod account;
+mod attempts;
 mod capture;
 mod console;
+#[cfg_attr(not(test), expect(dead_code, reason = "the login library reads"))]
+mod handover;
 mod input;
 mod ipc;
 mod log;
@@ -37,8 +41,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("serve") => serve(),
         Some("install") => {
-            let secrets = service::install::install()?;
-            print_login(&secrets.password);
+            service::install::install()?;
+            println!("address: {ADDRESS}");
+            println!(
+                "Log in with a Windows account that is an administrator or a remote desktop user."
+            );
             // Opening the firewall is a decision of the administrator.
             println!(
                 "\nTo let other computers in:\nnetsh advfirewall firewall add rule name=WinRDPd dir=in action=allow protocol=TCP localport={}",
@@ -67,7 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn print_login(password: &str) {
     println!("address:  {ADDRESS}");
     println!("username: {}", server::USERNAME);
-    // The operator needs this value to log in. It is random and protects no Windows account.
+    // The operator needs this value to log in. It is random and dies with the process.
     println!("password: {password}");
 }
 

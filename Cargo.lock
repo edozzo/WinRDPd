@@ -3571,6 +3571,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

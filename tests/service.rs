@@ -1,4 +1,5 @@
-//! The installed service, seen by a client. Run as administrator after `winrdpd install`.
+//! The installed service, seen by a client. Run as administrator after `winrdpd install`, one test at
+//! a time, with an account in `WINRDPD_USER` and `WINRDPD_PASSWORD` that has logged in before.
 
 #![allow(unsafe_code, reason = "display modes are only reachable through FFI")]
 
@@ -21,23 +22,31 @@ use windows::Win32::Graphics::Gdi::{
 };
 
 const PRIVATE: &str = r"C:\Program Files\WinRDPd\private";
+/// Enough for Windows to show the desktop, but not to create a new user profile.
+const LOGIN: Duration = Duration::from_secs(8);
 
+/// The account comes from the environment, because no test may know a real password.
 async fn log_in() -> Client {
-    let private = Path::new(PRIVATE);
-    let password = fs::read_to_string(private.join("password.txt")).unwrap();
-    let key = KeyPair::try_from(fs::read(private.join("key.der")).unwrap()).unwrap();
+    let account = |name| std::env::var(name).expect("set WINRDPD_USER and WINRDPD_PASSWORD");
+    try_log_in(&account("WINRDPD_USER"), &account("WINRDPD_PASSWORD"))
+        .await
+        .unwrap()
+}
+
+async fn try_log_in(username: &str, password: &str) -> ironrdp_connector::ConnectorResult<Client> {
+    let key = fs::read(Path::new(PRIVATE).join("key.der")).unwrap();
+    let key = KeyPair::try_from(key).unwrap();
     Client::log_in(
         ([127, 0, 0, 1], 3390).into(),
         key.public_key_raw(),
-        "winrdpd",
-        &password,
+        username,
+        password,
         DesktopSize {
             width: 800,
             height: 600,
         },
     )
     .await
-    .unwrap()
 }
 
 /// Reads for a while and returns the last image and how many updates arrived.
@@ -84,8 +93,8 @@ async fn client_sees_the_console_through_ctrl_alt_del_and_after_a_reconnect() {
     let start = Instant::now();
     let mut client = log_in().await;
     println!("login: {:?}", start.elapsed());
-    let (desktop, updates) = watch(&mut client, PAUSE).await;
-    println!("{updates} updates in {PAUSE:?}");
+    let (desktop, updates) = watch(&mut client, LOGIN).await;
+    println!("{updates} updates in {LOGIN:?}");
     assert!(
         desktop.chunks(4).any(|pixel| pixel != &desktop[..4]),
         "blank image"
@@ -115,31 +124,15 @@ async fn client_sees_the_console_through_ctrl_alt_del_and_after_a_reconnect() {
     // Only one client is admitted, and the service may still be closing the first.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let mut client = log_in().await;
-    let (again, _) = watch(&mut client, PAUSE).await;
-    if let Some(directory) = std::env::var_os("WINRDPD_SHOTS") {
-        for (name, image) in [
-            ("desktop", &desktop),
-            ("secure", &secure),
-            ("back", &back),
-            ("again", &again),
-        ] {
-            fs::write(Path::new(&directory).join(name), image).unwrap();
-        }
-        println!("{}x{}", client.image.width(), client.image.height());
-    }
+    let (again, _) = watch(&mut client, LOGIN).await;
     assert!(difference(&desktop, &secure) > 0.5);
     assert!(difference(&desktop, &back) < 0.5);
     assert!(difference(&desktop, &again) < 0.5);
 }
 
 #[tokio::test]
-#[ignore = "needs the installed service and may leave the current user logged out of the console"]
-async fn client_stays_while_the_console_session_changes() {
-    const PAUSE: Duration = Duration::from_secs(6);
-    let run = |program: &str, arguments: &[&str]| {
-        let output = Command::new(program).args(arguments).output().unwrap();
-        println!("{program}: {}", output.status);
-    };
+#[ignore = "needs the installed service and an account other than the current one"]
+async fn client_must_leave_when_another_user_takes_the_console() {
     // A query for the own session prints it with this mark.
     let sessions = Command::new("query").arg("session").output().unwrap();
     let sessions = String::from_utf8_lossy(&sessions.stdout).into_owned();
@@ -150,21 +143,22 @@ async fn client_stays_while_the_console_session_changes() {
         .unwrap();
 
     let mut client = log_in().await;
-    let (desktop, _) = watch(&mut client, PAUSE / 2).await;
-    // Windows opens a new console session, which shows the login screen.
-    run("tsdiscon", &[]);
-    let (login, _) = watch(&mut client, PAUSE).await;
-    run("tscon", &[id, "/dest:console"]);
-    let (back, _) = watch(&mut client, PAUSE).await;
-    if let Some(directory) = std::env::var_os("WINRDPD_SHOTS") {
-        for (name, image) in [("desktop", &desktop), ("secure", &login), ("back", &back)] {
-            fs::write(Path::new(&directory).join(name), image).unwrap();
+    watch(&mut client, LOGIN).await;
+    let status = Command::new("tscon")
+        .args([id, "/dest:console"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let end = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Err(end) = client.read().await {
+                break end;
+            }
         }
-    }
-    println!("login screen: {:.2}", difference(&desktop, &login));
-    println!("back: {:.2}", difference(&desktop, &back));
-    assert!(difference(&desktop, &login) > 0.5);
-    assert!(difference(&desktop, &back) < 0.5);
+    })
+    .await
+    .expect("the client still sees the console");
+    assert!(end.contains("administrative tool"), "{end}");
 }
 
 /// Changes the resolution until dropped. Windows does not store it.
@@ -194,7 +188,7 @@ impl Drop for Resolution {
 }
 
 #[tokio::test]
-#[ignore = "needs the installed service and briefly changes the resolution"]
+#[ignore = "needs the installed service, the current account, and briefly changes the resolution"]
 async fn client_follows_the_resolution() {
     const PAUSE: Duration = Duration::from_secs(4);
     let mut client = log_in().await;

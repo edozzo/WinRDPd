@@ -5,20 +5,23 @@
 
 pub mod files;
 pub mod install;
+mod offer;
 mod process;
+mod registration;
 mod security;
+mod sessions;
 
 use std::error::Error;
 use std::fs::File;
 use std::io::pipe;
 use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows::Win32::Security::Authentication::Identity::SendSAS;
-use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerW, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
     SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
@@ -26,16 +29,21 @@ use windows::Win32::System::Services::{
 };
 use windows::core::{HSTRING, PWSTR};
 
+use ironrdp_server::Credentials;
+
+use crate::account::{self, Sid};
+use crate::handover::Handover;
 use crate::ipc::{self, FromNetwork, ToNetwork};
 use crate::log::log;
-use files::Secrets;
+use crate::server::Identity;
+use offer::{Offer, Progress};
 use process::Child;
+use sessions::Access;
 
 const NAME: &str = "WinRDPd";
 const POLL: Duration = Duration::from_millis(250);
 /// Keeps a process that always fails from starting in a tight loop.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
-const NO_SESSION: u32 = u32::MAX;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -98,7 +106,7 @@ fn report(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, go
 fn supervise() -> Result<(), Box<dyn Error>> {
     let directory = files::own_directory()?;
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = supervise_once(&files::read_secrets(&directory)?) {
+        if let Err(error) = supervise_once(&files::read_identity(&directory)?) {
             log(&format!("restarting the network process: {error}"));
         }
         let failed = Instant::now();
@@ -110,27 +118,51 @@ fn supervise() -> Result<(), Box<dyn Error>> {
 }
 
 /// Runs one network process, and one helper at a time in the session that owns the console.
-fn supervise_once(secrets: &Secrets) -> Result<(), Box<dyn Error>> {
-    let mut network = Network::start(secrets)?;
+fn supervise_once(identity: &Identity) -> Result<(), Box<dyn Error>> {
+    let mut network = Network::start(identity)?;
+    let mut viewer: Option<Sid> = None;
     let mut helper: Option<(u32, Child)> = None;
     let mut failure: Option<(u32, Instant)> = None;
+    let mut entry: Option<Entry> = None;
     while !STOP.load(Ordering::Relaxed) {
         if !network.child.is_running() {
             return Err("it ended".into());
         }
-        // SAFETY: the function has no preconditions.
-        let session = unsafe { WTSGetActiveConsoleSessionId() };
-        let is_current = helper
-            .as_ref()
-            .is_some_and(|(owner, helper)| *owner == session && helper.is_running());
+        // Nobody gets a view before a login, and nobody sees the desktop of somebody else.
+        let session = match &viewer {
+            Some(user) => match sessions::open_to(user) {
+                Ok(Access::Allowed(session)) => Some(session),
+                Ok(Access::Changing) => None,
+                Ok(Access::OtherUser) => {
+                    log("another user is at the console");
+                    viewer = None;
+                    entry = None;
+                    ipc::send(&mut network.input, &ToNetwork::End)?;
+                    None
+                }
+                Err(error) => {
+                    log(&format!("cannot tell who is at the console: {error}"));
+                    None
+                }
+            },
+            None => None,
+        };
+        let is_current = match &helper {
+            Some((owner, helper)) => session == Some(*owner) && helper.is_running(),
+            None => session.is_none(),
+        };
         // A helper that just failed gets a pause, but a new session is served at once.
-        let must_wait = failure
-            .is_some_and(|(failed, since)| failed == session && since.elapsed() < RESTART_DELAY);
+        let must_wait = failure.is_some_and(|(failed, since)| {
+            session == Some(failed) && since.elapsed() < RESTART_DELAY
+        });
         if !is_current && !must_wait {
-            if helper.take().is_some_and(|(owner, _)| owner == session) {
+            let previous = helper.take().map(|(owner, _)| owner);
+            if let Some(session) = session
+                && previous == Some(session)
+            {
                 log(&format!("the helper in session {session} ended"));
                 failure = Some((session, Instant::now()));
-            } else if session != NO_SESSION {
+            } else if let Some(session) = session {
                 match network.start_helper(session) {
                     Ok(new) => {
                         log(&format!("showing session {session}"));
@@ -143,18 +175,113 @@ fn supervise_once(secrets: &Secrets) -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        thread::sleep(POLL);
+        if let Some(session) = session
+            && let Some(waiting) = &mut entry
+        {
+            match waiting.advance(session) {
+                Ok(true) => {}
+                Ok(false) => entry = None,
+                Err(error) => {
+                    log(&format!("the login screen got no credentials: {error}"));
+                    entry = None;
+                }
+            }
+        }
+        match network.messages.recv_timeout(POLL) {
+            Ok(FromNetwork::LogIn {
+                login,
+                username,
+                domain,
+                password,
+            }) => {
+                let result = Entry::new(Credentials {
+                    username,
+                    password,
+                    domain: Some(domain),
+                });
+                if let Err(error) = &result {
+                    log(&format!("login refused: {error}"));
+                }
+                entry = result.ok();
+                viewer = entry.as_ref().map(|entry| entry.user.clone());
+                failure = None;
+                let answer = ToNetwork::Answer {
+                    login,
+                    admitted: viewer.is_some(),
+                };
+                ipc::send(&mut network.input, &answer)?;
+            }
+            Ok(FromNetwork::Left) => {
+                viewer = None;
+                entry = None;
+            }
+            Ok(FromNetwork::Log(text)) => log(&format!("network: {text}")),
+            Ok(FromNetwork::SecureAttention) if viewer.is_some() => {
+                press_secure_attention();
+            }
+            Ok(FromNetwork::SecureAttention) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("it closed its pipe".into()),
+        }
     }
     Ok(())
+}
+
+fn press_secure_attention() {
+    log("pressing Ctrl+Alt+Del");
+    // Windows obeys only if the policy SoftwareSASGeneration allows it for services.
+    // SAFETY: the function has no preconditions. It reports no result.
+    unsafe { SendSAS(false) };
+}
+
+/// A verified user on the way to the desktop.
+struct Entry {
+    user: Sid,
+    offer: Offer,
+}
+
+impl Entry {
+    /// Checks the credentials and brings the user to the console.
+    fn new(credentials: Credentials) -> Result<Self, Box<dyn Error>> {
+        let account = account::verify(&credentials)?;
+        if !account.may_connect()? {
+            return Err("the account is neither an administrator nor a remote desktop user".into());
+        }
+        let user = account.sid()?;
+        let (domain, username) = user.names()?;
+        let offer = Offer::new(&Handover {
+            domain,
+            username,
+            password: credentials.password.clone(),
+        })?;
+        sessions::show(&user)?;
+        Ok(Self { user, offer })
+    }
+
+    /// Passes the lock or login screen. Returns whether there is more to do.
+    fn advance(&mut self, session: u32) -> Result<bool, Box<dyn Error>> {
+        if sessions::shows_desktop(session, &self.user)? {
+            return Ok(false);
+        }
+        match self.offer.advance(session)? {
+            Progress::Wait => Ok(true),
+            Progress::Attention => {
+                press_secure_attention();
+                Ok(true)
+            }
+            Progress::GiveUp => Err("nothing asked for them in time".into()),
+        }
+    }
 }
 
 struct Network {
     child: Child,
     input: File,
+    /// Everything here may be hostile.
+    messages: Receiver<FromNetwork>,
 }
 
 impl Network {
-    fn start(secrets: &Secrets) -> Result<Self, Box<dyn Error>> {
+    fn start(identity: &Identity) -> Result<Self, Box<dyn Error>> {
         let (child_input, input) = pipe()?;
         let (output, child_output) = pipe()?;
         let child = Child::start_network(child_input.into(), child_output.into())?;
@@ -162,14 +289,24 @@ impl Network {
         ipc::send(
             &mut input,
             &ToNetwork::Settings {
-                password: secrets.password.clone(),
-                certificate: secrets.identity.certificate.clone(),
-                key: secrets.identity.key.clone(),
+                certificate: identity.certificate.clone(),
+                key: identity.key.clone(),
             },
         )?;
-        // Ends with the process.
-        thread::spawn(move || listen(OwnedHandle::from(output).into()));
-        Ok(Self { child, input })
+        // Bounded, so that the process waits instead of filling memory.
+        let (sender, messages) = sync_channel(16);
+        // Ends with the process, or when it sends nonsense.
+        thread::spawn(move || {
+            let mut output = File::from(OwnedHandle::from(output));
+            while let Ok(message) = ipc::receive(&mut output)
+                && sender.send(message).is_ok()
+            {}
+        });
+        Ok(Self {
+            child,
+            input,
+            messages,
+        })
     }
 
     /// Starts a helper and connects it directly to the network process.
@@ -181,20 +318,5 @@ impl Network {
         let write = self.child.give(write.into())?;
         ipc::send(&mut self.input, &ToNetwork::Console { read, write })?;
         Ok(helper)
-    }
-}
-
-/// Obeys the network process, which may be hostile, until it ends or sends nonsense.
-fn listen(mut output: File) {
-    while let Ok(message) = ipc::receive(&mut output) {
-        match message {
-            FromNetwork::Log(text) => log(&format!("network: {text}")),
-            FromNetwork::SecureAttention => {
-                log("pressing Ctrl+Alt+Del");
-                // Windows obeys only if the policy SoftwareSASGeneration allows it for services.
-                // SAFETY: the function has no preconditions. It reports no result.
-                unsafe { SendSAS(false) };
-            }
-        }
     }
 }

@@ -1,6 +1,6 @@
 # ADR 0003: Console service with Windows accounts
 
-- Status: the goal and both login modes are accepted by the maintainer. The design is proposed. Step 1 of the [order of work](#order-of-work) is implemented.
+- Status: the goal and both login modes are accepted by the maintainer. The design is proposed. Steps 1 to 3 of the [order of work](#order-of-work) are implemented.
 - Date: 2026-12-26
 - Extends: [ADR 0001](0001-view-only-shadow-server.md) and [ADR 0002](0002-viewer-control.md)
 
@@ -35,13 +35,22 @@ Separate processes, because the network must not talk to SYSTEM code directly:
 | Network | LOCAL SERVICE, without privileges, low integrity | TLS, RDP and every byte from the client |
 | Console helper | SYSTEM, console session | Captures the input desktop and sends input. Has no network access |
 
-They talk through anonymous pipes. These have no name that another program could open, so the pipes need no authentication. The service passes them on when it starts a process. Messages have a fixed format and a maximum size, and the network process counts as untrusted: it can only send input, switch the capture on and off, ask for Ctrl+Alt+Del and write log lines.
+These processes talk through anonymous pipes. These have no name that another program could open, so the pipes need no authentication. The service passes them on when it starts a process. Messages have a fixed format and a maximum size, and the network process counts as untrusted: it can only ask for a login, send input, switch the capture on and off, ask for Ctrl+Alt+Del and write log lines. It gets access to the console only after a login that the service itself verified, and loses it when the client leaves.
 
 The network process may start no other process. Its access rules admit only SYSTEM and administrators, so other programs that run as LOCAL SERVICE should not be able to open it. That is not tested. If it ends, the service starts it again. If the console helper ends or the console session changes, the service starts a new helper and the client stays connected.
 
-The program and its data live below Program Files, where only administrators can write. The password, the TLS key and the log are in a directory that only administrators and SYSTEM can read.
+The program and its data live below Program Files, where only administrators can write. The TLS key and the log are in a directory that only administrators and SYSTEM can read.
 
-With NLA, a credential provider hands the credentials to the login screen. That is the [documented interface](https://learn.microsoft.com/en-us/windows/win32/secauthn/credential-providers-in-windows). It is a DLL that Windows loads into the login screen, so it must stay very small. Typing the password through `SendInput`, as the experiment did, depends on what is on the screen and is not acceptable for real use.
+When a user logs in, the service:
+
+1. checks the password with Windows and takes the account from the result, not from the name the client sent
+2. admits administrators and members of Remote Desktop Users, by SID
+3. connects the existing session of that user to the console, or disconnects the session of somebody else so that Windows shows a login screen
+4. hands the credentials to the login screen, if it is locked or nobody is logged in
+
+If another user takes the console later, the client is disconnected. After five failed logins an address is refused for ten minutes.
+
+With NLA, a credential provider hands the credentials to the login screen. That is the [documented interface](https://learn.microsoft.com/en-us/windows/win32/secauthn/credential-providers-in-windows). It is a DLL that Windows loads into the login screen, so it must stay very small. The service creates a named pipe for it only while a login waits. Only SYSTEM can open the pipe, and only a login screen in the console session gets the credentials. They serve once and expire after 30 seconds. UAC prompts are not affected. Typing the password through `SendInput`, as the experiment did, depends on what is on the screen and is not acceptable for real use.
 
 ## Requirements before Windows passwords are used
 
@@ -52,13 +61,16 @@ With NLA, a credential provider hands the credentials to the login screen. That 
 
 ## Order of work
 
-1. **Done.** Service, processes and pipes. The connection still uses NLA with a random password, created at the installation. The client then sees the login screen and types the Windows password there. The certificate is persistent already.
-2. Windows accounts and attempt limits.
-3. Credential provider, which completes the NLA mode.
+1. **Done.** Service, processes, pipes and persistent certificate.
+2. **Done.** Windows accounts and attempt limits.
+3. **Done.** Credential provider, which completes the NLA mode.
 4. The option without NLA.
 
 ## Limits
 
+- A user cannot type the password of another user into the login screen and continue as that user: the client is then disconnected and must log in again.
+- Windows ignores Win+L from `SendInput`. Lock through Ctrl+Alt+Del.
+- Memory that held a password is not wiped in every place.
 - Ctrl+Alt+Del needs the Windows policy `SoftwareSASGeneration`. Where it is not set, the installer must ask before changing it.
 - Whoever is at the physical screen sees everything the client does, but gets no sign that a client is connected. `winrdpd serve` has a window for that, the service has none.
 - Images pass through a pipe uncompressed. Shared memory would be faster, if measurements ever ask for it.

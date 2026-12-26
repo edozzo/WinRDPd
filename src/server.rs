@@ -3,16 +3,18 @@
 use std::error::Error;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroUsize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_server::{
-    BitmapUpdate, ConnectionHandler, ConnectionPolicy, Credentials, DEFAULT_REDRAW_INTERVAL,
-    DesktopSize, DisplayContext, DisplayUpdate, ErrorInfoDisconnectHandle, PixelFormat,
-    PostConnectionAction, RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, ServerError,
-    ServerResult,
+    BitmapUpdate, ConnectionHandler, ConnectionPolicy, CredentialDecision, CredentialOrigin,
+    CredentialValidationError, CredentialValidator, Credentials, CredsspBackend,
+    DEFAULT_REDRAW_INTERVAL, DesktopSize, DisplayContext, DisplayUpdate, ErrorInfoDisconnectHandle,
+    NStatusCode, PixelFormat, PostConnectionAction, RdpServer, RdpServerDisplay,
+    RdpServerDisplayUpdates, ServerError, ServerResult,
 };
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use tokio::sync::{mpsc, watch};
@@ -21,6 +23,7 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
+use crate::attempts::Attempts;
 use crate::capture::{self, BYTES_PER_PIXEL, Frame};
 use crate::input::{self, Control, Session};
 use crate::log::log;
@@ -75,7 +78,7 @@ pub fn run(
     let identity = Identity::new().map_err(|error| error.to_string())?;
     run_with(
         address,
-        password,
+        Login::Password(password),
         identity,
         requests,
         screen,
@@ -86,7 +89,7 @@ pub fn run(
 /// Like [`run`], but images and input go elsewhere.
 pub fn run_with<S, C>(
     address: SocketAddr,
-    password: String,
+    login: Login,
     identity: Identity,
     requests: std::sync::mpsc::Sender<Request>,
     screen: Screen<S, C>,
@@ -101,12 +104,63 @@ where
         .build()
         .map_err(Into::into)
         .and_then(|runtime| {
-            let mut server = build(address, password, identity, requests, screen, control)?;
+            let mut server = build(address, login, identity, requests, screen, control)?;
             tokio::task::LocalSet::new().block_on(&runtime, server.rdp.run())?;
             Ok(())
         });
     // The error crosses a thread boundary, which the boxed type does not allow.
     result.map_err(|error: Box<dyn Error>| error.to_string())
+}
+
+/// Who may log in. Both ways need NLA.
+pub enum Login {
+    /// The user [`USERNAME`] with this password.
+    Password(String),
+    /// Windows accounts.
+    Windows(Arc<dyn Accounts>),
+}
+
+/// Decides about clients that Windows already authenticated.
+#[async_trait::async_trait]
+pub trait Accounts: Send + Sync {
+    /// The name in the credentials is only a claim, which their password must prove.
+    async fn admit(&self, credentials: &Credentials) -> bool;
+    /// Runs after every connection, admitted or not.
+    fn left(&self);
+}
+
+/// Remembers for the attempt limit whether the current client was admitted.
+struct Validator {
+    accounts: Arc<dyn Accounts>,
+    admitted: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl CredentialValidator for Validator {
+    async fn validate(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<CredentialDecision, CredentialValidationError> {
+        let admitted = self.accounts.admit(credentials).await;
+        self.admitted.store(admitted, Ordering::Relaxed);
+        // The client must not learn whether the password or the authorization failed.
+        Ok(if admitted {
+            CredentialDecision::Accept
+        } else {
+            CredentialDecision::Reject
+        })
+    }
+
+    async fn validate_received(
+        &self,
+        credentials: &Credentials,
+        origin: CredentialOrigin,
+    ) -> Result<CredentialDecision, CredentialValidationError> {
+        match origin {
+            CredentialOrigin::CredSspDelegated => self.validate(credentials).await,
+            CredentialOrigin::ClientInfo => Ok(CredentialDecision::Reject),
+        }
+    }
 }
 
 /// Where the images come from.
@@ -126,7 +180,7 @@ struct Server {
 
 fn build<S, C>(
     address: SocketAddr,
-    password: String,
+    login: Login,
     identity: Identity,
     requests: std::sync::mpsc::Sender<Request>,
     screen: Screen<S, C>,
@@ -151,6 +205,7 @@ where
     // The handle exists only once the server that owns the display is built.
     let disconnect = Arc::new(OnceLock::new());
     let resized = Resized::default();
+    let admitted = Arc::new(AtomicBool::new(false));
     let mut rdp = RdpServer::builder()
         .with_addr(address)
         .with_hybrid(TlsAcceptor::from(Arc::new(tls)), public_key.clone())
@@ -169,16 +224,32 @@ where
         // The upstream default lets a second authenticated client evict the first.
         .with_connection_policy(ConnectionPolicy::Reject)
         .with_negotiation_timeout(NEGOTIATION_TIMEOUT)
-        .with_connection_handler(Some(Box::new(Connections { peer, resized })))
+        .with_connection_handler(Some(Box::new(Connections {
+            peer,
+            resized,
+            attempts: Attempts::default(),
+            tried: false,
+            admitted: Arc::clone(&admitted),
+            accounts: match &login {
+                Login::Password(_) => None,
+                Login::Windows(accounts) => Some(Arc::clone(accounts)),
+            },
+        })))
         .build();
     disconnect.get_or_init(|| rdp.error_info_disconnect_handle());
     // A client can ask for a full redraw as often as it likes.
     rdp.enable_redraw_pacing(DEFAULT_REDRAW_INTERVAL);
-    rdp.set_credentials(Some(Credentials {
-        username: USERNAME.to_owned(),
-        password,
-        domain: None,
-    }));
+    match login {
+        Login::Password(password) => rdp.set_credentials(Some(Credentials {
+            username: USERNAME.to_owned(),
+            password,
+            domain: None,
+        })),
+        Login::Windows(accounts) => {
+            rdp.set_credssp_backend(CredsspBackend::Windows);
+            rdp.set_credential_validator(Some(Arc::new(Validator { accounts, admitted })));
+        }
+    }
     Ok(Server { rdp, public_key })
 }
 
@@ -186,15 +257,35 @@ where
 struct Connections {
     peer: watch::Sender<Option<SocketAddr>>,
     resized: Resized,
+    attempts: Attempts,
+    /// Whether the current client sent credentials.
+    tried: bool,
+    /// Set by the [`Validator`], or here if the password alone decides.
+    admitted: Arc<AtomicBool>,
+    accounts: Option<Arc<dyn Accounts>>,
 }
 
 impl ConnectionHandler for Connections {
     fn on_accept(&mut self, peer: SocketAddr) -> bool {
         self.peer.send_replace(Some(peer));
+        self.tried = false;
+        self.admitted.store(false, Ordering::Relaxed);
         true
     }
 
+    fn logon_refusal(&mut self, peer: SocketAddr) -> Option<NStatusCode> {
+        let blocked = self.attempts.is_blocked(peer.ip(), Instant::now());
+        if blocked {
+            log(&format!("too many failed logins: peer={peer}"));
+        }
+        blocked.then_some(NStatusCode::ACCOUNT_LOCKED_OUT)
+    }
+
     fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
+        self.tried = true;
+        if self.accounts.is_none() {
+            self.admitted.store(success, Ordering::Relaxed);
+        }
         let peer = *self.peer.borrow();
         log(&format!(
             "login: peer={peer:?} success={success} reason={reason:?}"
@@ -209,6 +300,14 @@ impl ConnectionHandler for Connections {
     ) -> PostConnectionAction {
         // The client may have left in the middle of a change of size.
         self.resized.take();
+        if let Some(accounts) = &self.accounts {
+            accounts.left();
+        }
+        if self.admitted.load(Ordering::Relaxed) {
+            self.attempts.succeeded(peer.ip());
+        } else if self.tried {
+            self.attempts.failed(peer.ip(), Instant::now());
+        }
         // Clients that close their window often end with a reset, so an error is not a fault.
         log(&format!(
             "closed: peer={peer} duration={duration:.1?} error={error:?}"

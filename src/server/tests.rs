@@ -133,7 +133,7 @@ async fn with_server(scenario: impl AsyncFnOnce(Lab)) {
     let control = Control::new(move |new| log.lock().unwrap().extend_from_slice(new));
     let mut server = build(
         address,
-        password.clone(),
+        Login::Password(password.clone()),
         Identity::new().unwrap(),
         sender,
         screen,
@@ -398,4 +398,20 @@ fn passwords_are_long_and_differ() {
     let password = disposable_password().unwrap();
     assert_eq!(password.len(), PASSWORD_LENGTH);
     assert_ne!(password, disposable_password().unwrap());
+}
+
+#[tokio::test]
+async fn repeated_wrong_passwords_block_even_the_right_one() {
+    with_server(async |lab| {
+        for _ in 0..5 {
+            assert!(lab.log_in("wrong").await.is_err());
+        }
+        // Give the server time to finish the last connection, which might refuse this one too.
+        sleep(Duration::from_millis(200)).await;
+        for _ in 0..3 {
+            assert!(lab.log_in(&lab.password).await.is_err());
+        }
+        assert!(lab.requests.try_recv().is_err());
+    })
+    .await;
 }

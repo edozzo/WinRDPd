@@ -89,7 +89,7 @@ async fn viewer_clicks_and_types_on_the_real_desktop() {
     let control = Control::new(input::send);
     let mut server = build(
         address,
-        password.clone(),
+        Login::Password(password.clone()),
         Identity::new().unwrap(),
         sender,
         screen,

@@ -18,18 +18,29 @@ pub trait Message: Sized {
 /// From the service to the network process.
 pub enum ToNetwork {
     /// Always the first message.
-    Settings {
-        password: String,
-        certificate: Vec<u8>,
-        key: Vec<u8>,
-    },
+    Settings { certificate: Vec<u8>, key: Vec<u8> },
+    /// Answers the login with the same number. The console follows if it was admitted.
+    Answer { login: u32, admitted: bool },
+    /// The client must leave.
+    End,
     /// Handles, valid in the receiving process, of the pipes to a new console helper.
     Console { read: u64, write: u64 },
 }
 
 /// From the network process to the service.
-#[derive(Debug, PartialEq, Eq)]
+///
+/// Without `Debug`, so that no password can reach a log.
+#[derive(PartialEq, Eq)]
 pub enum FromNetwork {
+    /// The client wants to log in with these Windows credentials.
+    LogIn {
+        login: u32,
+        username: String,
+        domain: String,
+        password: String,
+    },
+    /// The client left, and nothing needs the console any more.
+    Left,
     /// The client pressed Ctrl+Alt+Del.
     SecureAttention,
     Log(String),
@@ -97,6 +108,14 @@ impl<'a> Fields<'a> {
         self.array().map(|[byte]| byte)
     }
 
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
     fn u32(&mut self) -> Option<u32> {
         self.array().map(u32::from_le_bytes)
     }
@@ -130,13 +149,8 @@ impl Message for ToNetwork {
 
     fn encode(&self, output: &mut Vec<u8>) {
         match self {
-            Self::Settings {
-                password,
-                certificate,
-                key,
-            } => {
+            Self::Settings { certificate, key } => {
                 output.push(0);
-                put_bytes(output, password.as_bytes());
                 put_bytes(output, certificate);
                 put_bytes(output, key);
             }
@@ -145,13 +159,18 @@ impl Message for ToNetwork {
                 output.extend_from_slice(&read.to_le_bytes());
                 output.extend_from_slice(&write.to_le_bytes());
             }
+            Self::Answer { login, admitted } => {
+                output.push(2);
+                output.extend_from_slice(&login.to_le_bytes());
+                output.push((*admitted).into());
+            }
+            Self::End => output.push(3),
         }
     }
 
     fn decode(input: &mut Fields<'_>) -> Option<Self> {
         Some(match input.u8()? {
             0 => Self::Settings {
-                password: input.text()?,
                 certificate: input.bytes()?,
                 key: input.bytes()?,
             },
@@ -159,6 +178,11 @@ impl Message for ToNetwork {
                 read: input.u64()?,
                 write: input.u64()?,
             },
+            2 => Self::Answer {
+                login: input.u32()?,
+                admitted: input.bool()?,
+            },
+            3 => Self::End,
             _ => return None,
         })
     }
@@ -174,6 +198,19 @@ impl Message for FromNetwork {
                 output.push(1);
                 put_bytes(output, text.as_bytes());
             }
+            Self::LogIn {
+                login,
+                username,
+                domain,
+                password,
+            } => {
+                output.push(2);
+                output.extend_from_slice(&login.to_le_bytes());
+                for text in [username, domain, password] {
+                    put_bytes(output, text.as_bytes());
+                }
+            }
+            Self::Left => output.push(3),
         }
     }
 
@@ -181,6 +218,13 @@ impl Message for FromNetwork {
         Some(match input.u8()? {
             0 => Self::SecureAttention,
             1 => Self::Log(input.text()?),
+            2 => Self::LogIn {
+                login: input.u32()?,
+                username: input.text()?,
+                domain: input.text()?,
+                password: input.text()?,
+            },
+            3 => Self::Left,
             _ => return None,
         })
     }
@@ -203,11 +247,7 @@ impl Message for ToConsole {
 
     fn decode(input: &mut Fields<'_>) -> Option<Self> {
         Some(match input.u8()? {
-            0 => Self::Capture(match input.u8()? {
-                0 => false,
-                1 => true,
-                _ => return None,
-            }),
+            0 => Self::Capture(input.bool()?),
             1 => {
                 let mut actions = Vec::new();
                 while !input.0.is_empty() {
@@ -379,32 +419,41 @@ mod tests {
 
     #[test]
     fn other_messages_survive_the_trip() {
-        let message = FromNetwork::Log("ciao".to_owned());
-        assert_eq!(round_trip(&message), message);
-        assert_eq!(
-            round_trip(&FromNetwork::SecureAttention),
-            FromNetwork::SecureAttention
-        );
-        let ToNetwork::Settings {
-            password,
-            certificate,
-            key,
-        } = round_trip(&ToNetwork::Settings {
-            password: "p".to_owned(),
+        for message in [
+            FromNetwork::Log("ciao".to_owned()),
+            FromNetwork::SecureAttention,
+            FromNetwork::Left,
+            FromNetwork::LogIn {
+                login: 7,
+                username: "u".to_owned(),
+                domain: String::new(),
+                password: "p".to_owned(),
+            },
+        ] {
+            assert!(round_trip(&message) == message);
+        }
+        assert!(matches!(
+            round_trip(&ToNetwork::Answer {
+                login: 7,
+                admitted: true
+            }),
+            ToNetwork::Answer {
+                login: 7,
+                admitted: true
+            }
+        ));
+        let ToNetwork::Settings { certificate, key } = round_trip(&ToNetwork::Settings {
             certificate: vec![1],
             key: vec![2, 3],
-        })
-        else {
+        }) else {
             panic!("other message")
         };
-        assert_eq!(
-            (password.as_str(), certificate, key),
-            ("p", vec![1], vec![2, 3])
-        );
+        assert_eq!((certificate, key), (vec![1], vec![2, 3]));
         assert!(matches!(
             round_trip(&ToNetwork::Console { read: 5, write: 6 }),
             ToNetwork::Console { read: 5, write: 6 }
         ));
+        assert!(matches!(round_trip(&ToNetwork::End), ToNetwork::End));
         let FromConsole::Image(frame) = round_trip(&FromConsole::Image(Frame {
             width: 2,
             height: 1,

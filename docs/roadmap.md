@@ -148,6 +148,20 @@ TermService stayed stopped throughout. The account and its profile were removed.
 
 Still to check: mstsc as a client, a restart of the computer, typing a password on the login screen, UAC prompts, long sessions.
 
+### M9. Login with a Windows account
+
+Steps 2 and 3 of ADR 0003, on 2026-12-26 with TermService stopped, an IronRDP client over loopback and a temporary unprivileged account:
+
+- A wrong password was refused, and so was the right one until the account was in Remote Desktop Users.
+- A user who had never logged in reached the desktop with one login from the client. The session of the administrator went to the background and kept running.
+- A second login returned to the same session at once. After a lock, the next login unlocked it.
+- The client was disconnected when the administrator took the console back.
+- The removal deleted the files and the registration of the login library.
+
+The tests of the login screen, Ctrl+Alt+Del and the resolution from M8 now need an account. The one for the resolution was not repeated.
+
+Still to check: mstsc as a client, domain and Microsoft accounts, expired passwords, a restart of the computer.
+
 ## Research
 
 ### Several sessions at the same time

@@ -1,6 +1,7 @@
 //! The network process of the service: the RDP server without any access to the desktop.
 //!
-//! It runs with few rights, because it reads bytes from strangers. Images come from the console
+//! It runs with few rights, because it reads bytes from strangers. The service decides who may log
+//! in, and gives access to the desktop only afterwards. Images come from the console
 //! helper and input goes there. The helper changes with the console session, clients stay.
 
 #![allow(unsafe_code, reason = "handles arrive as numbers from the service")]
@@ -13,13 +14,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as sync_mpsc};
 use std::thread;
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use ironrdp_server::Credentials;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::capture::Frame;
 use crate::input::{Action, Control, Held};
 use crate::ipc::{self, ACTIONS_PER_MESSAGE, FromConsole, FromNetwork, ToConsole, ToNetwork};
 use crate::log::set_sink;
-use crate::server::{self, Identity, Screen};
+use crate::server::{self, Accounts, Identity, Login, Screen};
 use crate::viewing::{Request, Viewing};
 
 /// Used until the first helper reports the real size. A later image corrects it.
@@ -34,25 +36,34 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
         let output = Arc::clone(&output);
         move |message| tell_service(&output, &FromNetwork::Log(shortened(message)))
     });
-    let ToNetwork::Settings {
-        password,
-        certificate,
-        key,
-    } = ipc::receive(&mut input)?
-    else {
+    let ToNetwork::Settings { certificate, key } = ipc::receive(&mut input)? else {
         return Err("the service sent no settings".into());
     };
 
     let console = Console::default();
+    let (answer, answers) = mpsc::channel(1);
     thread::spawn({
         let console = console.clone();
         move || {
-            // An error means that the service ended.
-            while let Ok(ToNetwork::Console { read, write }) = ipc::receive(&mut input) {
-                // SAFETY: the service duplicated both handles into this process for this message
-                // only, so each gets its single owner here.
-                let (read, write) = unsafe { (adopt(read), adopt(write)) };
-                console.attach(read, write);
+            loop {
+                match ipc::receive(&mut input) {
+                    Ok(ToNetwork::Console { read, write }) => {
+                        // SAFETY: the service duplicated both handles into this process for this message
+                        // only, so each gets its single owner here.
+                        let (read, write) = unsafe { (adopt(read), adopt(write)) };
+                        console.attach(read, write);
+                    }
+                    Ok(ToNetwork::Answer { login, admitted }) => {
+                        if admitted {
+                            console.state().closed = false;
+                        }
+                        // Fails only when the server is ending.
+                        let _ = answer.blocking_send((login, admitted));
+                    }
+                    Ok(ToNetwork::End) => console.close(),
+                    // An error means that the service ended.
+                    Ok(ToNetwork::Settings { .. }) | Err(_) => break,
+                }
             }
             std::process::exit(0);
         }
@@ -70,6 +81,10 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
             move || console.capture()
         },
     };
+    let accounts = ServiceAccounts {
+        output: Arc::clone(&output),
+        answers: AsyncMutex::new((0, answers)),
+    };
     let mut attention = SecureAttention::default();
     let control = Control::new(move |actions| {
         if attention.pressed(actions) {
@@ -81,8 +96,49 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
     });
     let identity = Identity { certificate, key };
     Ok(server::run_with(
-        address, password, identity, requests, screen, control,
+        address,
+        Login::Windows(Arc::new(accounts)),
+        identity,
+        requests,
+        screen,
+        control,
     )?)
+}
+
+/// Asks the service, because this process has no right to look into accounts.
+struct ServiceAccounts {
+    output: Arc<Mutex<File>>,
+    /// The number of the last login, and the answers of the service.
+    answers: AsyncMutex<(u32, mpsc::Receiver<(u32, bool)>)>,
+}
+
+#[async_trait::async_trait]
+impl Accounts for ServiceAccounts {
+    async fn admit(&self, credentials: &Credentials) -> bool {
+        let mut state = self.answers.lock().await;
+        let (last, answers) = &mut *state;
+        *last = last.wrapping_add(1);
+        tell_service(
+            &self.output,
+            &FromNetwork::LogIn {
+                login: *last,
+                username: credentials.username.clone(),
+                domain: credentials.domain.clone().unwrap_or_default(),
+                password: credentials.password.clone(),
+            },
+        );
+        // An earlier login may have been given up before its answer came.
+        while let Some((login, admitted)) = answers.recv().await {
+            if login == *last {
+                return admitted;
+            }
+        }
+        false
+    }
+
+    fn left(&self) {
+        tell_service(&self.output, &FromNetwork::Left);
+    }
 }
 
 /// # Safety
@@ -122,6 +178,8 @@ struct State {
     input: Option<File>,
     /// Where images go while a client watches.
     viewer: Option<mpsc::Sender<Frame>>,
+    /// Set until the next login, so that a client cannot start late.
+    closed: bool,
 }
 
 impl Console {
@@ -174,9 +232,21 @@ impl Console {
     fn capture(&self) -> mpsc::Receiver<Frame> {
         let (viewer, frames) = mpsc::channel(1);
         let mut state = self.state();
+        if state.closed {
+            // Without a sender the session ends.
+            return frames;
+        }
         state.viewer = Some(viewer);
         state.tell(&ToConsole::Capture(true));
         frames
+    }
+
+    /// Ends the session of the client.
+    fn close(&self) {
+        let mut state = self.state();
+        state.viewer = None;
+        state.input = None;
+        state.closed = true;
     }
 
     fn tell(&self, message: &ToConsole) {
@@ -305,5 +375,18 @@ mod tests {
             ipc::receive::<ToConsole>(&mut input).unwrap(),
             ToConsole::Capture(false)
         );
+    }
+
+    #[test]
+    fn closing_ends_the_session_and_refuses_a_late_start() {
+        let console = Console::default();
+        let (mut input, _output) = helper(&console);
+        let mut frames = console.capture();
+        assert!(ipc::receive::<ToConsole>(&mut input).is_ok());
+        console.close();
+        assert!(frames.blocking_recv().is_none());
+        assert!(console.capture().blocking_recv().is_none());
+        // The helper is told nothing more.
+        assert!(ipc::receive::<ToConsole>(&mut input).is_err());
     }
 }

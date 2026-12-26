@@ -35,6 +35,8 @@ sha2 = "0.11"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 
 [target.'cfg(windows)'.dependencies]
+# The macros of `windows` name this crate, which it uses anyway.
+windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -47,8 +49,11 @@ windows = { version = "0.62.2", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_StationsAndDesktops",
@@ -58,6 +63,13 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Windows loads this library into the login screen.
+[lib]
+name = "winrdpd_login"
+path = "src/login/lib.rs"
+crate-type = ["cdylib"]
+doctest = false
 
 [[example]]
 name = "dxgi_probe"
