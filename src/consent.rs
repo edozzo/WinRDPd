@@ -42,7 +42,7 @@ impl Permission {
 enum State {
     Idle,
     Asking { request: Request, since: Instant },
-    Viewing(Request),
+    Viewing { request: Request, since: Instant },
 }
 
 /// Holds at most one request, because the server admits one viewer.
@@ -85,7 +85,10 @@ impl Consent {
         self.state = match std::mem::replace(&mut self.state, State::Idle) {
             State::Asking { request, since } if now.duration_since(since) >= ALLOW_DELAY => {
                 request.allowed.send_replace(true);
-                State::Viewing(request)
+                State::Viewing {
+                    request,
+                    since: now,
+                }
             }
             unchanged => unchanged,
         };
@@ -113,7 +116,7 @@ impl Consent {
             State::Asking { request, since } => {
                 request.allowed.is_closed() || now.duration_since(*since) >= ANSWER_TIMEOUT
             }
-            State::Viewing(request) => request.allowed.is_closed(),
+            State::Viewing { request, .. } => request.allowed.is_closed(),
         };
         if over {
             self.stop();
@@ -144,11 +147,21 @@ impl Consent {
                     stop: Some("Refuse"),
                 }
             }
-            State::Viewing(request) => View {
-                text: format!("{} IS VIEWING THIS SCREEN.", request.viewer),
-                allow: None,
-                stop: Some("Stop"),
-            },
+            State::Viewing { request, since } => {
+                let seconds = now.duration_since(*since).as_secs();
+                View {
+                    // The first image Windows delivers is blank, and the next one comes only when
+                    // the screen changes. The running time makes it change every second.
+                    text: format!(
+                        "{} IS VIEWING THIS SCREEN.\n\nTime: {}:{:02}",
+                        request.viewer,
+                        seconds / 60,
+                        seconds % 60
+                    ),
+                    allow: None,
+                    stop: Some("Stop"),
+                }
+            }
         }
     }
 }
@@ -237,6 +250,15 @@ mod tests {
         drop(permission);
         consent.tick(now);
         assert_eq!(consent.view(now).stop, None);
+    }
+
+    #[test]
+    fn viewing_changes_the_screen_every_second() {
+        let (consent, _permission, now) = viewing();
+        let text = |seconds| consent.view(now + Duration::from_secs(seconds)).text;
+        assert!(text(0).ends_with("Time: 0:00"));
+        assert!(text(1).ends_with("Time: 0:01"));
+        assert!(text(61).ends_with("Time: 1:01"));
     }
 
     #[test]

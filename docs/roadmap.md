@@ -93,7 +93,9 @@ Automated tests, over loopback with a fake screen, show that:
 
 A separate local test captured the real desktop at its full size.
 
-Still to check by hand: the real desktop in mstsc and FreeRDP, access from another computer, a lock during viewing, and whether mstsc reconnects by itself after a refusal.
+The maintainer viewed the real desktop with a client on the same machine. The picture stayed black until the client left full screen. Two causes are possible, and neither is confirmed: a full screen client that covers the desktop it shows, or a screen that did not change. The first image from DXGI was blank in 8 of 8 measurements, and the next one comes only when the screen changes, so the status window now shows a running time.
+
+Still to check by hand: whether the black screen is gone, FreeRDP, access from another computer, a lock during viewing, and whether mstsc reconnects by itself after a refusal.
 
 The negotiation limit stays at 10 seconds. A client may need a second attempt if its user types the password slowly.
 
