@@ -55,3 +55,8 @@ test = true
 [[example]]
 name = "synthetic_server"
 test = true
+
+# A client that sends data too early trips a debug assertion here and stops the server.
+# Release builds discard that data, so development builds must behave the same way.
+[profile.dev.package.ironrdp-async]
+debug-assertions = false

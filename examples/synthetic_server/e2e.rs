@@ -168,6 +168,24 @@ impl Client {
     }
 }
 
+/// Negotiates NLA and completes the TLS handshake, but sends no CredSSP message.
+async fn connect_until_credssp(lab: &Lab, config: Config) -> ironrdp_tls::TlsStream<TcpStream> {
+    let tcp = TcpStream::connect(lab.address).await.unwrap();
+    let mut connector = ClientConnector::new(config, tcp.local_addr().unwrap());
+    let mut framed = TokioFramed::new(tcp);
+    ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+        .await
+        .unwrap();
+    ironrdp_tls::upgrade_with_certificate_validation(
+        framed.into_inner_no_leftover(),
+        "localhost",
+        ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
+    )
+    .await
+    .unwrap()
+    .0
+}
+
 fn active_stage(result: ConnectionResult) -> ActiveStage {
     ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -306,6 +324,50 @@ async fn malformed_negotiation_does_not_stop_the_server() {
             let mut stream = TcpStream::connect(lab.address).await.unwrap();
             stream.write_all(input).await.unwrap();
         }
+        let mut client = Client::connect(&lab, &lab.password).await.unwrap();
+        client.next_counter(0).await;
+    })
+    .await;
+}
+
+/// A client must wait for the negotiation response before it starts TLS. Upstream only
+/// checks this with a debug assertion, which let one stray byte stop a debug build.
+#[tokio::test]
+async fn data_sent_before_the_negotiation_response_does_not_stop_the_server() {
+    with_server(NEGOTIATION_TIMEOUT, async |lab| {
+        // An X.224 connection request for HYBRID and HYBRID_EX, then a stray byte.
+        let request = [
+            3, 0, 0, 19, 14, 0xe0, 0, 0, 0, 0, 0, 1, 0, 8, 0, 10, 0, 0, 0, b'A',
+        ];
+        let mut stream = TcpStream::connect(lab.address).await.unwrap();
+        stream.write_all(&request).await.unwrap();
+        // The response proves that the server read the request.
+        stream.read_u8().await.unwrap();
+        drop(stream);
+
+        let mut client = Client::connect(&lab, &lab.password).await.unwrap();
+        client.next_counter(0).await;
+    })
+    .await;
+}
+
+/// The SPNEGO parser panics on this token. Upstream catches the panic, which only works
+/// while panics unwind.
+#[tokio::test]
+async fn malformed_spnego_token_does_not_stop_the_server() {
+    with_server(NEGOTIATION_TIMEOUT, async |lab| {
+        let config = client_config(USERNAME, &lab.password, true);
+        let mut tls = connect_until_credssp(&lab, config).await;
+        // A version 6 TSRequest whose only token is an empty GSS-API initial token.
+        let request = [
+            0x30, 17, 0xa0, 3, 2, 1, 6, 0xa1, 10, 0x30, 8, 0x30, 6, 0xa0, 4, 4, 2, 0x60, 0,
+        ];
+        tls.write_all(&request).await.unwrap();
+        tls.flush().await.unwrap();
+        // Whether the server answers or hangs up does not matter, only that it is done.
+        let _ = tls.read_to_end(&mut Vec::new()).await;
+        assert_eq!(lab.streams_opened.load(Ordering::Relaxed), 0);
+
         let mut client = Client::connect(&lab, &lab.password).await.unwrap();
         client.next_counter(0).await;
     })
@@ -476,20 +538,8 @@ mod windows_accounts {
     /// Authenticates as `attacker`, delegates `claimed` with a wrong password, and returns
     /// the server's Early User Authorization Result ([MS-RDPBCGR] 5.4.2.2).
     async fn log_in_with_forged_name(lab: &Lab, attacker: &Account, claimed: &str) -> u32 {
-        let tcp = TcpStream::connect(lab.address).await.unwrap();
         let config = client_config(&attacker.username, &attacker.password, true);
-        let mut connector = ClientConnector::new(config, tcp.local_addr().unwrap());
-        let mut framed = TokioFramed::new(tcp);
-        ironrdp_tokio::connect_begin(&mut framed, &mut connector)
-            .await
-            .unwrap();
-        let (mut tls, _) = ironrdp_tls::upgrade_with_certificate_validation(
-            framed.into_inner_no_leftover(),
-            "localhost",
-            ironrdp_tls::CertificateValidation::DangerouslyAcceptInvalidCertificate,
-        )
-        .await
-        .unwrap();
+        let mut tls = connect_until_credssp(lab, config).await;
 
         let identity = |username: &str, password: &str| AuthIdentity {
             username: Username::new(username, None).unwrap(),

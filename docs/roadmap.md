@@ -66,11 +66,22 @@ After unlock the probe could capture again at once. Windows does not ask for con
 
 Not covered: locks longer than a few seconds, the secure desktop without a lock (UAC, Ctrl+Alt+Del), user switching, repeated runs.
 
+### Fuzzing the connection sequence
+
+**The last run found no crash, hang or excessive memory use.** The targets in `fuzz/` run the IronRDP server on bytes in memory. `pre_auth` covers negotiation and CredSSP up to the login. `post_auth` covers the connection sequence and the session, with plain TLS in place of NLA. On 2026-12-26 each target ran for 45 minutes, about 960,000 connections, with AddressSanitizer and debug assertions. Coverage was still growing slowly, so longer runs may find more.
+
+Both findings below can be triggered without credentials, and each has a regression test that also passes in a release build:
+
+- One stray byte after the X.224 request stopped a debug build, through a debug assertion in `ironrdp-async` 0.14.0. Release builds discard the data. `Cargo.toml` now disables that assertion in development builds too.
+- A malformed SPNEGO token makes `picky-krb` 0.13.3 panic. `ironrdp-acceptor` catches the panic and refuses the client, which works only [while panics unwind](threat-model.md#threats-and-required-controls).
+
+Not covered: a completed CredSSP exchange, the Windows CredSSP backend, TLS records, timing, several connections at once, input and channel handlers beyond the defaults.
+
 ## Next
 
 ### M5. View-only shadow server
 
-Combine the previous milestones: explicit local consent, visible status, revocation, one viewer, no input. Add fuzzing of the connection sequence first, because the upstream fuzz targets do not reference the acceptor, server or CredSSP code.
+Combine the previous milestones: explicit local consent, visible status, revocation, one viewer, no input.
 
 ## Research
 

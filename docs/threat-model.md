@@ -32,6 +32,7 @@ An administrator, or malware already running as the user, is out of scope: both 
 | Session takeover | Use `ConnectionPolicy::Reject`. The upstream default with NLA is `Preempt`. | Tested in the synthetic server |
 | Password guessing | Limit attempts per peer and record failures without credentials. | Not implemented |
 | Stalled handshake | 10 s negotiation limit. Upstream limits finalization to 30 s. | Negotiation tested |
+| Panic on malformed input | Never build with `panic = "abort"`: upstream relies on catching panics in CredSSP parsers. Keep fuzzing, and run the regression tests in release builds too. | Two cases tested in the synthetic server |
 | Memory exhaustion | Produce frames on demand. Bound every producer that feeds the unbounded upstream event queue. | Synthetic frames only |
 | Input through an optional channel | IronRDP always registers the AInput and Echo channels. Keep the input handler empty in view-only mode. | Empty handler, no dedicated test |
 | Secrets in logs | At debug level, IronRDP logs CredSSP messages with NTLM tokens. Never enable debug or trace output for its acceptor and sspi crates. | No log subscriber is installed |

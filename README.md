@@ -31,6 +31,15 @@ cargo run --locked --example synthetic_server
 cargo run --locked --example synthetic_server -- --windows-account
 ```
 
+## Fuzz the connection sequence
+
+This needs a nightly toolchain and the AddressSanitizer runtime of Visual Studio. The first build takes several minutes.
+
+```powershell
+# Sends mutated client data to an in-memory server. The other target is post_auth.
+.\fuzz\run.ps1 pre_auth -Seconds 60
+```
+
 See the [technical assessment](docs/README.md), [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
 ## License
