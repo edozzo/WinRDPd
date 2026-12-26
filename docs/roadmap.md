@@ -109,11 +109,19 @@ A client can control the desktop, as described in [ADR 0002](adr/0002-viewer-con
 
 Still to check: mstsc and FreeRDP as clients, other keyboard layouts, the wheel and extended keys on the real desktop.
 
-## Next
+## In progress
 
 ### M7. Can the console be reached before login and across users?
 
-Today the server shares only the desktop of the user who starts it. The question is whether a service can show the login screen and then the desktop of whichever user logs in at the console, without TermService. Start with a local experiment without a network listener, because such a service needs SYSTEM rights.
+Today the server shares only the desktop of the user who starts it. The goal is a service that shows the login screen, and then the desktop of whichever user logs in at the console, without TermService. The maintainer wants both ways to log in: Windows credentials sent in advance through NLA, and without NLA by typing them on the login screen.
+
+`examples/console_probe` is a local experiment without a network listener. A service runs as SYSTEM in session 0 and starts a helper in the console session. First run, with TermService stopped:
+
+- The helper captured the normal desktop.
+- After a lock it followed the change to the `Winlogon` desktop and captured the lock screen at full size. The first attempt failed with "the keyed mutex was abandoned", and the next one worked.
+- The lock screen asks for Ctrl+Alt+Del. A key sent with `SendInput` did not get past it. Windows accepts that combination from software only through `SendSAS`, and from a service only if the policy `SoftwareSASGeneration` allows it. On the test machine it already does.
+
+Still open: sending Ctrl+Alt+Del from the service, typing on the login screen, a login by another user, and the change of console session that follows. NLA needs a way to hand the received credentials to the login screen. A credential provider is the documented one.
 
 ## Research
 

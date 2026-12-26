@@ -50,6 +50,14 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Extra APIs of the console experiment.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Security_Authentication_Identity",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
+] }
+
 [[example]]
 name = "dxgi_probe"
 test = true

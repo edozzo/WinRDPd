@@ -79,14 +79,14 @@ fn capture_until_closed(frames: &mpsc::Sender<Frame>) -> Result<()> {
     Ok(())
 }
 
-struct Duplicator {
+pub struct Duplicator {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
 }
 
 impl Duplicator {
-    fn primary() -> Result<Self> {
+    pub fn primary() -> Result<Self> {
         // SAFETY: the function has no preconditions, and the result is checked.
         let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }?;
         // The first output of the first adapter shows the primary display.
@@ -110,7 +110,7 @@ impl Duplicator {
     }
 
     /// Waits briefly for a new image. `None` means that nothing but the pointer changed.
-    fn next_frame(&self) -> Result<Option<Frame>> {
+    pub fn next_frame(&self) -> Result<Option<Frame>> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         // SAFETY: both out pointers refer to locals that outlive the call.
