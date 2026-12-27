@@ -22,7 +22,7 @@ pub fn lock() -> Result<(), Box<dyn Error>> {
 }
 
 pub fn run() -> Result<(), Box<dyn Error>> {
-    let (mut orders, output) = crate::standard_pipes()?;
+    let (mut orders, output) = crate::argument_pipes()?;
     let output = Mutex::new(output);
     let send = Arc::new(move |message: &FromSession| {
         let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);

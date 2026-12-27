@@ -10,7 +10,8 @@
 )]
 
 use ironrdp_server::Credentials;
-use windows::Win32::Foundation::{ERROR_LOGON_FAILURE, HANDLE};
+use windows::Win32::Foundation::{ERROR_LOGON_FAILURE, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, GetLengthSid, GetTokenInformation,
     LOGON32_LOGON_NETWORK, LOGON32_PROVIDER_DEFAULT, LogonUserW, LookupAccountSidW, PSID,
@@ -121,6 +122,20 @@ impl Sid {
         &self.0
     }
 
+    /// The form that access rules use, such as `S-1-5-18`.
+    pub fn text(&self) -> Result<String> {
+        let mut bytes = self.0.clone();
+        let mut text = PWSTR::null();
+        // SAFETY: the bytes are a valid SID, and the out pointer is a live local. The string is copied
+        // before it is freed in the documented way.
+        unsafe {
+            ConvertSidToStringSidW(PSID(bytes.as_mut_ptr().cast()), &mut text)?;
+            let copy = text.to_string();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            Ok(copy?)
+        }
+    }
+
     /// The domain and the name that Windows uses for the account.
     pub fn names(&self) -> Result<(String, String)> {
         let mut bytes = self.0.clone();
@@ -189,6 +204,13 @@ mod tests {
     #[test]
     fn unknown_account_is_not_verified() {
         assert!(verify(&credentials("winrdpd-no-such-user")).is_err());
+    }
+
+    #[test]
+    fn identifiers_have_a_text() {
+        let system = Sid(vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+        assert_eq!(system.text().unwrap(), "S-1-5-18");
+        assert!(Sid::for_test(1).text().is_err());
     }
 
     #[test]

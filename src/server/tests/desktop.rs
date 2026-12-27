@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use super::*;
+use crate::input;
 
 /// Shows a text box until told to stop, then returns its text.
 fn text_box(focused: &AtomicBool, stop: &AtomicBool) -> String {

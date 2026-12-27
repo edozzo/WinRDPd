@@ -1,13 +1,12 @@
 //! Starts the other processes of the service, with the rights and the session each one needs.
 
 use std::ffi::c_void;
-use std::io::pipe;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, LocalFree,
-    SetHandleInformation, WAIT_TIMEOUT,
+    DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT,
+    HLOCAL, LocalFree, SetHandleInformation, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows::Win32::Security::{
@@ -49,26 +48,25 @@ impl Child {
     pub fn start_network(input: OwnedHandle, output: OwnedHandle) -> Result<Self> {
         // An empty name asks for a new window station, because the token cannot open the one of
         // the service.
-        start(raw(&network_token()?), "network", "", input, output)
+        start(raw(&network_token()?), "network", "", Some((input, output)))
     }
 
-    pub fn start_console(session: u32, input: OwnedHandle, output: OwnedHandle) -> Result<Self> {
+    /// The process opens the pipes with this name.
+    pub fn start_console(session: u32, pipes: &str) -> Result<Self> {
         let token = console_token(session)?;
-        start(raw(&token), "console", "winsta0\\default", input, output)
+        let mode = format!("console {pipes}");
+        start(raw(&token), &mode, "winsta0\\default", None)
     }
 
     /// Runs with the rights of the user, in the session that the token belongs to.
-    pub fn start_session(user: &Account, input: OwnedHandle, output: OwnedHandle) -> Result<Self> {
-        let token = user.token();
-        start(token, "session", "winsta0\\default", input, output)
+    pub fn start_session(user: &Account, pipes: &str) -> Result<Self> {
+        let mode = format!("session {pipes}");
+        start(user.token(), &mode, "winsta0\\default", None)
     }
 
     /// Locks the desktop of the user and ends.
     pub fn start_lock(user: &Account) -> Result<Self> {
-        // It neither reads nor writes.
-        let (input, output) = pipe()?;
-        let desktop = "winsta0\\default";
-        start(user.token(), "lock", desktop, input.into(), output.into())
+        start(user.token(), "lock", "winsta0\\default", None)
     }
 
     pub fn id(&self) -> u32 {
@@ -101,6 +99,23 @@ impl Child {
             )
         }?;
         Ok(given.0 as usize as u64)
+    }
+
+    /// Closes a handle in the process that [`Self::give`] moved there.
+    pub fn take_back(&self, handle: u64) {
+        // SAFETY: the process handle is open. The other one was given to the process, which was never
+        // told about it and so cannot use it.
+        let _ = unsafe {
+            DuplicateHandle(
+                raw(&self.process),
+                HANDLE(handle as usize as *mut c_void),
+                HANDLE::default(),
+                std::ptr::null_mut(),
+                0,
+                false,
+                DUPLICATE_CLOSE_SOURCE,
+            )
+        };
     }
 }
 
@@ -209,15 +224,15 @@ fn console_token(session: u32) -> Result<OwnedHandle> {
 }
 
 /// Starts this executable. Only the supervising thread may call this, because the pipes can be
-/// inherited for a moment.
+/// inherited for a moment. Pipes are only for a process in the same session, since Windows supports
+/// no inheritance between sessions.
 fn start(
     token: HANDLE,
     mode: &str,
     desktop: &str,
-    input: OwnedHandle,
-    output: OwnedHandle,
+    pipes: Option<(OwnedHandle, OwnedHandle)>,
 ) -> Result<Child> {
-    for handle in [&input, &output] {
+    for handle in pipes.iter().flat_map(|(input, output)| [input, output]) {
         // SAFETY: the handle is open.
         unsafe { SetHandleInformation(raw(handle), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }?;
     }
@@ -225,14 +240,16 @@ fn start(
     let wide = |text: String| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
     let mut command = wide(format!("\"{}\" {mode}", executable.display()));
     let mut desktop = wide(desktop.to_owned());
-    let startup = STARTUPINFOW {
+    let mut startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         lpDesktop: PWSTR(desktop.as_mut_ptr()),
-        dwFlags: STARTF_USESTDHANDLES,
-        hStdInput: raw(&input),
-        hStdOutput: raw(&output),
         ..Default::default()
     };
+    if let Some((input, output)) = &pipes {
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = raw(input);
+        startup.hStdOutput = raw(output);
+    }
 
     let mut process = PROCESS_INFORMATION::default();
     with_rules(PRIVATE, |security| {
@@ -245,7 +262,7 @@ fn start(
                 Some(PWSTR(command.as_mut_ptr())),
                 Some(security),
                 Some(security),
-                true,
+                pipes.is_some(),
                 CREATE_NO_WINDOW | CREATE_SUSPENDED,
                 None,
                 None,

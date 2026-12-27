@@ -21,7 +21,7 @@ use windows::core::Result;
 
 use crate::capture::{self, Changes, Duplicator, FRAME_INTERVAL};
 use crate::display;
-use crate::input;
+use crate::input::{self, Down};
 use crate::ipc::{self, FromConsole, ToConsole};
 use crate::log::log;
 
@@ -30,7 +30,7 @@ const ALL_DESKTOP_RIGHTS: DESKTOP_ACCESS_FLAGS = DESKTOP_ACCESS_FLAGS(0x01FF);
 const RETRY: Duration = Duration::from_millis(50);
 
 pub fn run() -> std::result::Result<(), Box<dyn Error>> {
-    let (orders, output) = crate::standard_pipes()?;
+    let (orders, output) = crate::argument_pipes()?;
     let (switch, switches) = channel();
     thread::spawn(move || {
         obey(orders, &switch);
@@ -43,6 +43,7 @@ pub fn run() -> std::result::Result<(), Box<dyn Error>> {
 /// Returns when the network process ended or sent nonsense.
 fn obey(mut orders: File, switch: &Sender<bool>) {
     let mut desktop = InputDesktop::default();
+    let mut down = Down::default();
     loop {
         match ipc::receive(&mut orders) {
             Ok(ToConsole::Capture(on)) => {
@@ -51,6 +52,7 @@ fn obey(mut orders: File, switch: &Sender<bool>) {
             Ok(ToConsole::Input(actions)) => {
                 // Between two desktops there is nothing that could receive the input.
                 if desktop.follow().is_ok() {
+                    down.watch(&actions);
                     input::send(&actions);
                 }
             }
@@ -60,7 +62,13 @@ fn obey(mut orders: File, switch: &Sender<bool>) {
                     log(&format!("the resolution stays: {error}"));
                 }
             }
-            Err(_) => return,
+            Err(_) => {
+                // The network process may have ended while the client held a key.
+                if desktop.follow().is_ok() {
+                    input::send(&down.release());
+                }
+                return;
+            }
         }
     }
 }

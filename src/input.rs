@@ -59,6 +59,8 @@ const DIVERTED_LIMIT: usize = 1024;
 
 type Output = Box<dyn FnMut(&[Action]) + Send>;
 type Size = (NonZeroU16, NonZeroU16);
+/// More than anybody has fingers for, but few enough to release quickly.
+const DOWN_LIMIT: usize = 256;
 
 /// Receives the input of whichever client is connected. Clones share their state.
 #[derive(Clone)]
@@ -104,6 +106,11 @@ impl Control {
         state.diverted = None;
     }
 
+    /// Releases all keys at once, for a program that is about to end.
+    pub fn end(&self) {
+        self.state().end();
+    }
+
     /// Must run inside a Tokio runtime.
     pub fn begin(&self, permission: Permission, size: Size) -> Session {
         self.state().session = Some((permission.clone(), size));
@@ -123,6 +130,37 @@ impl Control {
     fn state(&self) -> MutexGuard<'_, State> {
         // The state is valid after every statement, so a panic elsewhere does not matter.
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The keys and buttons that are down because of the actions it saw.
+#[derive(Default)]
+pub struct Down(BTreeSet<Held>);
+
+impl Down {
+    pub fn watch(&mut self, actions: &[Action]) {
+        for action in actions {
+            match action {
+                Action::Down(held) => {
+                    // Limited, because the actions may come from a hostile process.
+                    if self.0.len() < DOWN_LIMIT {
+                        self.0.insert(*held);
+                    }
+                }
+                Action::Up(held) => {
+                    self.0.remove(held);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The actions that release everything.
+    pub fn release(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .map(Action::Up)
+            .collect()
     }
 }
 
@@ -436,6 +474,20 @@ mod tests {
         assert_eq!(diverted.len(), DIVERTED_LIMIT);
         assert_eq!(diverted.recv().await, Some(Action::Down(A)));
         assert_eq!(lab.take(), []);
+    }
+
+    #[test]
+    fn what_is_down_is_released_once() {
+        let mut down = Down::default();
+        down.watch(&[
+            Action::Down(Held::Left),
+            Action::Down(Held::Right),
+            Action::Down(Held::Left),
+            Action::MoveTo(1, 1),
+            Action::Up(Held::Right),
+        ]);
+        assert_eq!(down.release(), [Action::Up(Held::Left)]);
+        assert_eq!(down.release(), []);
     }
 
     #[tokio::test]

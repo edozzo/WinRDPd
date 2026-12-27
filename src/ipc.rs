@@ -34,6 +34,8 @@ pub enum ToNetwork {
     Welcome { arrival: u32, allowed: bool },
     /// The client must leave.
     End,
+    /// The console helper must end. It releases all keys first.
+    NoConsole,
     /// Handles, valid in the receiving process, of the pipes to a new console helper.
     Console { read: u64, write: u64 },
     /// The same for a new process of the user.
@@ -52,6 +54,8 @@ pub enum FromNetwork {
         domain: String,
         password: String,
     },
+    /// Clients can connect from now on.
+    Listening,
     /// A client connected and asks whether it may try to log in.
     Arrived {
         arrival: u32,
@@ -229,6 +233,7 @@ impl Message for ToNetwork {
                 output.push((*admitted).into());
             }
             Self::End => output.push(3),
+            Self::NoConsole => output.push(6),
             Self::Welcome { arrival, allowed } => {
                 output.push(5);
                 output.extend_from_slice(&arrival.to_le_bytes());
@@ -261,6 +266,7 @@ impl Message for ToNetwork {
                 arrival: input.u32()?,
                 allowed: input.bool()?,
             },
+            6 => Self::NoConsole,
             _ => return None,
         })
     }
@@ -296,6 +302,7 @@ impl Message for FromNetwork {
                 output.extend_from_slice(&client.port().to_le_bytes());
             }
             Self::Failed => output.push(5),
+            Self::Listening => output.push(6),
         }
     }
 
@@ -315,6 +322,7 @@ impl Message for FromNetwork {
                 client: SocketAddrV4::new(Ipv4Addr::from(input.array::<4>()?), input.u16()?),
             },
             5 => Self::Failed,
+            6 => Self::Listening,
             _ => return None,
         })
     }
@@ -346,6 +354,10 @@ impl Message for ToConsole {
             1 => {
                 let mut actions = Vec::new();
                 while !input.0.is_empty() {
+                    // The limit in bytes allows more of the short ones.
+                    if actions.len() == ACTIONS_PER_MESSAGE {
+                        return None;
+                    }
                     actions.push(decode_action(input)?);
                 }
                 Self::Input(actions)
@@ -708,6 +720,19 @@ mod tests {
     }
 
     #[test]
+    fn too_many_actions_are_refused() {
+        let encoded = |count| {
+            let mut bytes = Vec::new();
+            ToConsole::Input(vec![Action::Down(Held::Left); count]).encode(&mut bytes);
+            bytes
+        };
+        let decoded = |bytes: Vec<u8>| ToConsole::decode(&mut Fields(&bytes));
+        assert!(decoded(encoded(ACTIONS_PER_MESSAGE)).is_some());
+        assert!(encoded(ACTIONS_PER_MESSAGE + 1).len() < ToConsole::LIMIT);
+        assert!(decoded(encoded(ACTIONS_PER_MESSAGE + 1)).is_none());
+    }
+
+    #[test]
     fn a_full_batch_of_input_fits() {
         let message = ToConsole::Input(vec![Action::MoveTo(1, 2); ACTIONS_PER_MESSAGE]);
         assert_eq!(round_trip(&message), message);
@@ -762,6 +787,11 @@ mod tests {
             ToNetwork::Session { read: 5, write: 6 }
         ));
         assert!(matches!(round_trip(&ToNetwork::End), ToNetwork::End));
+        assert!(matches!(
+            round_trip(&ToNetwork::NoConsole),
+            ToNetwork::NoConsole
+        ));
+        assert!(round_trip(&FromNetwork::Listening) == FromNetwork::Listening);
         let welcome = ToNetwork::Welcome {
             arrival: 7,
             allowed: true,

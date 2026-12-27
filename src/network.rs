@@ -20,6 +20,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::capture::Update;
+use crate::hardening;
 use crate::input::{Action, Control, Held};
 use crate::ipc::{
     self, ACTIONS_PER_MESSAGE, FromConsole, FromNetwork, FromSession, ToConsole, ToNetwork,
@@ -53,7 +54,10 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
             let _ = tell_service(&output, &FromNetwork::Log(ipc::shortened(message)));
         }
     });
-    serve(address, input, output).inspect_err(|error| log(&format!("ended: {error}")))
+    hardening::apply()
+        .map_err(Into::into)
+        .and_then(|()| serve(address, input, output))
+        .inspect_err(|error| log(&format!("ended: {error}")))
 }
 
 /// Lets the service read why this process ends.
@@ -116,6 +120,7 @@ fn serve(address: SocketAddr, mut input: File, output: Arc<Outbox>) -> Result<()
                     Ok(ToNetwork::Welcome { arrival, allowed }) => {
                         let _ = welcome.send((arrival, allowed));
                     }
+                    Ok(ToNetwork::NoConsole) => console.detach(),
                     Ok(ToNetwork::End) => {
                         console.close();
                         session.close();
@@ -152,6 +157,7 @@ fn serve(address: SocketAddr, mut input: File, output: Arc<Outbox>) -> Result<()
         welcomes: Mutex::new((0, welcomes)),
     };
     let mut attention = SecureAttention::default();
+    let service = Arc::clone(&output);
     let control = Control::new(move |actions| {
         if attention.pressed(actions) {
             // As above.
@@ -169,7 +175,16 @@ fn serve(address: SocketAddr, mut input: File, output: Arc<Outbox>) -> Result<()
         Login::Form(accounts)
     };
     Ok(server::run_with(
-        address, login, identity, requests, screen, control,
+        address,
+        login,
+        identity,
+        requests,
+        screen,
+        control,
+        || {
+            // As above.
+            let _ = tell_service(&service, &FromNetwork::Listening);
+        },
     )?)
 }
 
@@ -369,6 +384,11 @@ impl Console {
         state.viewer = Some(viewer);
         state.tell(&ToConsole::Capture(true));
         frames
+    }
+
+    /// The end of its pipe makes the helper release all keys and end. The viewer stays.
+    fn detach(&self) {
+        self.state().input = None;
     }
 
     /// Ends the session of the client.

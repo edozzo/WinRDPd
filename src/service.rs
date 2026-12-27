@@ -4,6 +4,7 @@
 
 #![allow(unsafe_code, reason = "service APIs are only reachable through FFI")]
 
+mod channel;
 mod event;
 pub mod files;
 pub mod install;
@@ -29,9 +30,9 @@ use windows::Win32::Foundation::{ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows::Win32::Security::Authentication::Identity::SendSAS;
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerW, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
-    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING,
-    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
-    StartServiceCtrlDispatcherW,
+    SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    SetServiceStatus, StartServiceCtrlDispatcherW,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -43,6 +44,7 @@ use crate::handover::{self, Handover};
 use crate::ipc::{self, FromNetwork, ToNetwork};
 use crate::log::log;
 use crate::server::Identity;
+use channel::Channel;
 use event::Event;
 use offer::{Offer, Progress};
 use process::Child;
@@ -59,6 +61,10 @@ pub enum Mode {
 const NAME: &str = "WinRDPd";
 pub const WITHOUT_NLA: &str = "without-nla";
 const POLL: Duration = Duration::from_millis(250);
+/// How long the network process may take until clients can connect, repetitions included.
+const START_LIMIT: Duration = Duration::from_secs(20);
+/// How long a helper may take to release the keys of the client.
+const RELEASE_LIMIT: Duration = Duration::from_millis(500);
 /// Keeps a process that always fails from starting in a tight loop.
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 
@@ -96,10 +102,11 @@ extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
         Ok(status) => status,
         Err(error) => return log(&format!("no service handler: {error}")),
     };
-    report(status, SERVICE_RUNNING, true);
+    report(status, SERVICE_START_PENDING, true);
     log("service started");
     let mut relock = Relock::default();
-    let result = supervise(&mut relock);
+    // Only now can clients connect.
+    let result = supervise(&mut relock, &|| report(status, SERVICE_RUNNING, true));
     if relock.is_pending() {
         // After this nobody would lock the desktop any more.
         log("locking the desktop before the service ends");
@@ -114,11 +121,16 @@ extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
 }
 
 fn report(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, good: bool) {
-    let is_ending = state == SERVICE_STOP_PENDING;
+    let longest = match state {
+        SERVICE_START_PENDING => START_LIMIT + RESTART_DELAY,
+        SERVICE_STOP_PENDING => relock::LONGEST,
+        _ => Duration::ZERO,
+    };
+    let is_pending = !longest.is_zero();
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
-        dwControlsAccepted: if is_ending { 0 } else { SERVICE_ACCEPT_STOP },
+        dwControlsAccepted: if is_pending { 0 } else { SERVICE_ACCEPT_STOP },
         dwWin32ExitCode: if good {
             NO_ERROR.0
         } else {
@@ -126,12 +138,8 @@ fn report(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, go
         },
         dwServiceSpecificExitCode: u32::from(!good),
         // One step, and how long it may take.
-        dwCheckPoint: is_ending.into(),
-        dwWaitHint: if is_ending {
-            relock::LONGEST.as_millis() as u32
-        } else {
-            0
-        },
+        dwCheckPoint: is_pending.into(),
+        dwWaitHint: longest.as_millis() as u32,
     };
     // SAFETY: the handle comes from the service manager and the status is a live local.
     if let Err(error) = unsafe { SetServiceStatus(handle, &status) } {
@@ -139,7 +147,7 @@ fn report(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, go
     }
 }
 
-fn supervise(relock: &mut Relock) -> Result<(), Box<dyn Error>> {
+fn supervise(relock: &mut Relock, ready: &dyn Fn()) -> Result<(), Box<dyn Error>> {
     // The installer writes the mode into the command line of the service. Anything unknown is safe.
     let mode = match std::env::args().nth(2).as_deref() {
         Some(WITHOUT_NLA) => Mode::WithoutNla,
@@ -148,10 +156,21 @@ fn supervise(relock: &mut Relock) -> Result<(), Box<dyn Error>> {
     let directory = files::own_directory()?;
     // Outlives the network process, so that a crash lifts no block.
     let mut door = Door::default();
+    let start = Instant::now();
+    let mut is_ready = false;
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) =
-            supervise_once(&files::read_identity(&directory)?, mode, relock, &mut door)
-        {
+        let identity = files::read_identity(&directory)?;
+        let mut listening = || {
+            if !std::mem::replace(&mut is_ready, true) {
+                ready();
+            }
+        };
+        let result = supervise_once(&identity, mode, relock, &mut door, &mut listening);
+        if let Err(error) = result {
+            if !is_ready && start.elapsed() >= START_LIMIT {
+                // Whoever starts the service must learn that nobody can connect.
+                return Err(error);
+            }
             log(&format!("restarting the network process: {error}"));
         }
         // The end of the network process ends the connection too.
@@ -173,15 +192,37 @@ fn supervise_once(
     mode: Mode,
     relock: &mut Relock,
     door: &mut Door,
+    listening: &mut dyn FnMut(),
 ) -> Result<(), Box<dyn Error>> {
     let mut network = Network::start(identity, mode)?;
-    let mut viewer: Option<Sid> = None;
     let mut console = Follower::new("console helper");
+    let result = serve(&mut network, &mut console, relock, door, listening);
+    // The end of its pipes makes the helper release the keys of the client.
+    drop(network);
+    if let Some((_, helper)) = &console.current {
+        helper.has_ended_within(RELEASE_LIMIT);
+    }
+    result
+}
+
+fn serve(
+    network: &mut Network,
+    console: &mut Follower<Child>,
+    relock: &mut Relock,
+    door: &mut Door,
+    listening: &mut dyn FnMut(),
+) -> Result<(), Box<dyn Error>> {
+    let start = Instant::now();
+    let mut is_listening = false;
+    let mut viewer: Option<Sid> = None;
     let mut user_process = Follower::new("user process");
     let mut entry: Option<Entry> = None;
     while !STOP.load(Ordering::Relaxed) {
         if !network.child.is_running() {
             return Err("it ended".into());
+        }
+        if !is_listening && start.elapsed() > START_LIMIT {
+            return Err("it does not listen".into());
         }
         // Nobody gets a view before a login, and nobody sees the desktop of somebody else.
         let (session, is_logged_in) = match &viewer {
@@ -204,6 +245,10 @@ fn supervise_once(
             },
             None => (None, false),
         };
+        if console.must_leave(session) {
+            network.tell(ToNetwork::NoConsole)?;
+            console.leave(RELEASE_LIMIT);
+        }
         console.follow(session, |session| network.start_console(session));
         // The rights of the user exist only after the login.
         if let Some(user) = &viewer {
@@ -231,6 +276,10 @@ fn supervise_once(
             event::report(Event::BlocksLifted, "an administrator lifted all blocks");
         }
         match network.messages.recv_timeout(POLL) {
+            Ok(FromNetwork::Listening) => {
+                is_listening = true;
+                listening();
+            }
             Ok(FromNetwork::Arrived { arrival, client }) => {
                 // The least trusted process may say anything.
                 let known = origin::is_connected(client, network.child.id(), crate::ADDRESS.port());
@@ -390,14 +439,30 @@ impl Entry {
     }
 }
 
+/// What a [`Follower`] needs from a process. Tests replace it.
+trait Process {
+    fn is_running(&self) -> bool;
+    fn has_ended_within(&self, time: Duration) -> bool;
+}
+
+impl Process for Child {
+    fn is_running(&self) -> bool {
+        self.is_running()
+    }
+
+    fn has_ended_within(&self, time: Duration) -> bool {
+        self.has_ended_within(time)
+    }
+}
+
 /// A process that follows the console from one session to the next.
-struct Follower {
+struct Follower<P> {
     name: &'static str,
-    current: Option<(u32, Child)>,
+    current: Option<(u32, P)>,
     failure: Option<(u32, Instant)>,
 }
 
-impl Follower {
+impl<P: Process> Follower<P> {
     fn new(name: &'static str) -> Self {
         Self {
             name,
@@ -406,27 +471,45 @@ impl Follower {
         }
     }
 
+    /// Whether the process runs in another session than this one.
+    fn must_leave(&self, session: Option<u32>) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|(place, process)| session != Some(*place) && process.is_running())
+    }
+
+    /// Gives the process a moment to end by itself, and then ends it.
+    fn leave(&mut self, limit: Duration) {
+        if let Some((_, process)) = self.current.take() {
+            process.has_ended_within(limit);
+        }
+    }
+
     /// Makes sure that the process runs in this session, or nowhere.
     fn follow(
         &mut self,
         session: Option<u32>,
-        start: impl FnOnce(u32) -> Result<Child, Box<dyn Error>>,
+        start: impl FnOnce(u32) -> Result<P, Box<dyn Error>>,
     ) {
         let is_current = match &self.current {
             Some((place, process)) => session == Some(*place) && process.is_running(),
             None => session.is_none(),
         };
-        // A process that just failed gets a pause, but a new session is served at once.
-        let must_wait = self.failure.is_some_and(|(failed, since)| {
-            session == Some(failed) && since.elapsed() < RESTART_DELAY
-        });
-        if is_current || must_wait {
+        if is_current {
             return;
         }
+        // Before any pause, because it must not stay in a session that lost the console.
         let previous = self.current.take().map(|(place, _)| place);
         let Some(session) = session else {
             return;
         };
+        // A process that just failed gets a pause, but a new session is served at once.
+        if self
+            .failure
+            .is_some_and(|(failed, since)| session == failed && since.elapsed() < RESTART_DELAY)
+        {
+            return;
+        }
         let name = self.name;
         if previous == Some(session) {
             log(&format!("the {name} in session {session} ended"));
@@ -496,33 +579,92 @@ impl Network {
             .map_err(|_| "it does not read its messages".into())
     }
 
-    fn start_console(&mut self, session: u32) -> Result<Child, Box<dyn Error>> {
+    fn start_console(&self, session: u32) -> Result<Child, Box<dyn Error>> {
         self.connect(
-            |input, output| Child::start_console(session, input, output),
+            None,
+            |pipes| Child::start_console(session, pipes),
             |read, write| ToNetwork::Console { read, write },
         )
     }
 
-    fn start_session(&mut self, user: &Sid, session: u32) -> Result<Child, Box<dyn Error>> {
-        let user = sessions::token_of(user, session)?;
+    fn start_session(&self, user: &Sid, session: u32) -> Result<Child, Box<dyn Error>> {
+        let account = sessions::token_of(user, session)?;
         self.connect(
-            |input, output| Child::start_session(&user, input, output),
+            Some(&user.text()?),
+            |pipes| Child::start_session(&account, pipes),
             |read, write| ToNetwork::Session { read, write },
         )
     }
 
     /// Connects a new process directly to the network process.
     fn connect(
-        &mut self,
-        start: impl FnOnce(OwnedHandle, OwnedHandle) -> windows::core::Result<Child>,
+        &self,
+        account: Option<&str>,
+        start: impl FnOnce(&str) -> windows::core::Result<Child>,
         message: impl FnOnce(u64, u64) -> ToNetwork,
     ) -> Result<Child, Box<dyn Error>> {
-        let (input, write) = pipe()?;
-        let (read, output) = pipe()?;
-        let process = start(input.into(), output.into())?;
-        let read = self.child.give(read.into())?;
-        let write = self.child.give(write.into())?;
-        self.tell(message(read, write))?;
+        let channel = Channel::new(account)?;
+        let process = start(channel.name())?;
+        let (read, write) = channel.connect(&process)?;
+        let read = self.child.give(read)?;
+        let write = self
+            .child
+            .give(write)
+            .inspect_err(|_| self.child.take_back(read))?;
+        self.tell(message(read, write)).inspect_err(|_| {
+            self.child.take_back(read);
+            self.child.take_back(write);
+        })?;
         Ok(process)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    struct Fake<'a>(&'a Cell<bool>);
+
+    impl Process for Fake<'_> {
+        fn is_running(&self) -> bool {
+            self.0.get()
+        }
+
+        fn has_ended_within(&self, _time: Duration) -> bool {
+            !self.0.get()
+        }
+    }
+
+    #[test]
+    fn process_leaves_a_session_that_lost_the_console_even_during_a_pause() {
+        let runs = Cell::new(true);
+        let mut follower = Follower::new("test");
+        follower.follow(Some(1), |_| Err("no".into()));
+        assert!(follower.failure.is_some());
+        follower.follow(Some(2), |_| Ok(Fake(&runs)));
+        assert!(follower.must_leave(Some(1)) && !follower.must_leave(Some(2)));
+        // Session 1 still has its pause, but the process of session 2 must go.
+        follower.follow(Some(1), |_| panic!("too early"));
+        assert!(follower.current.is_none());
+    }
+
+    #[test]
+    fn process_that_ended_starts_again_after_a_pause() {
+        let runs = Cell::new(true);
+        let mut follower = Follower::new("test");
+        follower.follow(Some(1), |_| Ok(Fake(&runs)));
+        follower.follow(Some(1), |_| panic!("it runs"));
+        runs.set(false);
+        assert!(!follower.must_leave(Some(2)));
+        follower.follow(Some(1), |_| panic!("too early"));
+        follower.follow(Some(1), |_| panic!("too early"));
+        follower.failure = None;
+        runs.set(true);
+        follower.follow(Some(1), |_| Ok(Fake(&runs)));
+        assert!(follower.current.is_some());
+        follower.follow(None, |_| panic!("nowhere"));
+        assert!(follower.current.is_none());
     }
 }

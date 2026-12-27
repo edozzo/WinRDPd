@@ -33,7 +33,7 @@ use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use crate::attempts::Door;
 use crate::capture::{self, BYTES_PER_PIXEL, Frame, Update};
 use crate::display;
-use crate::input::{self, Control, Session};
+use crate::input::{Control, Session};
 use crate::log::log;
 use crate::pointer::{Pixels, Pointer};
 use crate::viewing::{Permission, Request};
@@ -85,6 +85,7 @@ pub fn run(
     address: SocketAddr,
     password: String,
     requests: std::sync::mpsc::Sender<Request>,
+    control: Control,
 ) -> Result<(), String> {
     let screen = Screen {
         size: || display::size().map_err(|error| error.to_string()),
@@ -101,11 +102,12 @@ pub fn run(
         identity,
         requests,
         screen,
-        Control::new(input::send),
+        control,
+        || {},
     )
 }
 
-/// Like [`run`], but images and input go elsewhere.
+/// Like [`run`], but images and input go elsewhere. Calls `listening` once clients can connect.
 pub fn run_with<S, C>(
     address: SocketAddr,
     login: Login,
@@ -113,6 +115,7 @@ pub fn run_with<S, C>(
     requests: std::sync::mpsc::Sender<Request>,
     screen: Screen<S, C>,
     control: Control,
+    listening: impl FnOnce(),
 ) -> Result<(), String>
 where
     S: Fn() -> Result<(u32, u32), String> + Send + 'static,
@@ -124,6 +127,7 @@ where
         .map_err(Into::into)
         .and_then(|runtime| {
             let server = build(address, login, identity, requests, screen, control)?;
+            listening();
             tokio::task::LocalSet::new().block_on(&runtime, server.run())?;
             Ok(())
         });
