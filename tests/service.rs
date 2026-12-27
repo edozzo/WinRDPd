@@ -215,7 +215,12 @@ async fn text_is_copied_in_both_directions() {
 }
 
 /// Pastes into a program that starts empty, then copies what it made of the content.
-async fn paste_and_copy(program: &str, format: ClipboardFormat, content: Vec<u8>) -> Vec<u8> {
+async fn paste_and_copy(
+    program: &str,
+    format: ClipboardFormat,
+    content: Vec<u8>,
+    is_selected: bool,
+) -> Vec<u8> {
     let mut client = log_in().await;
     watch(&mut client, LOGIN).await;
     run_dialog(&mut client, program).await;
@@ -226,8 +231,11 @@ async fn paste_and_copy(program: &str, format: ClipboardFormat, content: Vec<u8>
     watch(&mut client, PAUSE).await;
     press(&mut client, &[CONTROL, (0x2F, NO_FLAGS)]).await;
     watch(&mut client, 2 * PAUSE).await;
-    press(&mut client, &[CONTROL, (0x1E, NO_FLAGS)]).await;
-    watch(&mut client, PAUSE).await;
+    if !is_selected {
+        // Select everything.
+        press(&mut client, &[CONTROL, (0x1E, NO_FLAGS)]).await;
+        watch(&mut client, PAUSE).await;
+    }
     client.clipboard.lock().unwrap().offered.clear();
     press(&mut client, &[CONTROL, (0x2E, NO_FLAGS)]).await;
     let copied = timeout(Duration::from_secs(10), client.paste(format)).await;
@@ -253,7 +261,8 @@ async fn images_are_copied_in_both_directions() {
     image.resize(40, 0);
     image.extend(COLOR.repeat((SIDE * SIDE) as usize));
     let format = ClipboardFormat::new(ClipboardFormatId::CF_DIB);
-    let copied = paste_and_copy("mspaint.exe", format, image).await;
+    // Paint selects what it pasted. Everything would be the whole canvas.
+    let copied = paste_and_copy("mspaint.exe", format, image, true).await;
     let number = |at: usize| i32::from_le_bytes(copied[at..at + 4].try_into().unwrap());
     let bits = copied[14];
     println!("{} × {} with {bits} bits", number(4), number(8));
@@ -269,7 +278,7 @@ async fn rich_text_is_copied_in_both_directions() {
     let format = ClipboardFormat::new(ClipboardFormatId::new(0xC100))
         .with_name(ClipboardFormatName::new_static("Rich Text Format"));
     let text = br"{\rtf1\ansi plain {\b winrdpd}}".to_vec();
-    let copied = paste_and_copy("wordpad.exe", format, text).await;
+    let copied = paste_and_copy("wordpad.exe", format, text, false).await;
     let copied = String::from_utf8_lossy(&copied);
     println!("{copied}");
     let bold = copied.find(r"\b").expect("nothing is bold");

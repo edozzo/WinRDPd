@@ -175,7 +175,9 @@ On 2026-12-26, with the installed service, TermService stopped, an IronRDP clien
 
 `tests/service.rs` repeats these. The tests for Ctrl+Alt+Del and for another user at the console passed in the same session.
 
-**The virtual machine hung twice during such tests**, at 12:14 and about 13:35, and needed a hard restart. Both times a test was moving the console to another session. Many other switches went well, and Windows left no dump, so the cause is unknown. It may lie in the display software of the virtual machine.
+A later run on the same day had failures. The service took the desktop for locked before Windows had locked it, so a client that returned at once stayed at the lock screen. The tests for files and rich text failed that way. The one for images copied the whole canvas of Paint. Both causes are corrected, but the live tests have not been repeated since.
+
+**The virtual machine hung four times during such tests**, at 12:14, 13:35, 14:58 and 15:47, and needed a hard restart. The first three times a test had just moved the console to another session. The last time no session changed: the service had pressed Ctrl+Alt+Del to unlock the desktop. Windows still wrote events for two minutes after that, so at least a part of it kept running. There is no dump and the cause is unknown. The Qubes display agent was only waiting for a client, according to its log. The next hang should be ended with an NMI from the host, which may leave a dump.
 
 Not covered: mstsc and FreeRDP for all of this, images and rich text on a real desktop, very large files.
 

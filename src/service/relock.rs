@@ -2,6 +2,7 @@
 //!
 //! Otherwise whoever is at the physical screen could use it after the client left.
 
+use std::thread;
 use std::time::{Duration, Instant};
 
 use super::process::Child;
@@ -13,6 +14,7 @@ use crate::log::log;
 const PATIENCE: Duration = Duration::from_secs(40);
 /// How long Windows may take to accept the request.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const LOCK_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Default)]
 pub struct Relock {
@@ -69,13 +71,43 @@ fn lock(user: &Sid, session: u32) -> Result<(), Box<dyn std::error::Error>> {
     if !Child::start_lock(&account)?.has_ended_within(LOCK_TIMEOUT) {
         return Err("Windows did not answer".into());
     }
+    // Windows locks only after the program ended. A client that logs in before that would find the
+    // desktop open, get no help with the lock screen, and leave the desktop open afterwards.
+    if !comes_true(LOCK_TIMEOUT, || {
+        !sessions::shows_desktop(session, user).unwrap_or(true)
+    }) {
+        return Err("it stayed open".into());
+    }
     log("locked the desktop after the client left");
     Ok(())
+}
+
+/// Asks again and again until the answer is yes or the time is over.
+fn comes_true(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !condition() {
+        if start.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(LOCK_POLL);
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_ends_with_the_change_or_the_time() {
+        let mut looks = 0;
+        assert!(comes_true(Duration::from_secs(60), || {
+            looks += 1;
+            looks == 3
+        }));
+        assert_eq!(looks, 3);
+        assert!(!comes_true(LOCK_POLL, || false));
+    }
 
     /// Returns whether the desktop is locked after this time.
     fn locks(relock: &mut Relock, now: Instant, is_there: bool) -> bool {
