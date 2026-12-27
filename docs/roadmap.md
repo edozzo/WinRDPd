@@ -177,7 +177,7 @@ On 2026-12-26, with the installed service, TermService stopped, an IronRDP clien
 
 A later run on the same day had failures. The service took the desktop for locked before Windows had locked it, so a client that returned at once stayed at the lock screen. The tests for files and rich text failed that way. The one for images copied the whole canvas of Paint. Both causes are corrected, but the live tests have not been repeated since.
 
-**The virtual machine hung four times during such tests**, at 12:14, 13:35, 14:58 and 15:47, and needed a hard restart. The first three times a test had just moved the console to another session. The last time no session changed: the service had pressed Ctrl+Alt+Del to unlock the desktop. Windows still wrote events for two minutes after that, so at least a part of it kept running. There is no dump and the cause is unknown. The Qubes display agent was only waiting for a client, according to its log. The next hang should be ended with an NMI from the host, which may leave a dump.
+**The virtual machine hung four times during such tests** that day, at 12:14, 13:35, 14:58 and 15:47, and needed a hard restart. It hung a fifth time later. The first three times a test had just moved the console to another session. The last time no session changed: the service had pressed Ctrl+Alt+Del to unlock the desktop. Windows still wrote events for two minutes after that, so at least a part of it kept running. There is no dump and the cause is unknown. The Qubes display agent was only waiting for a client, according to its log. The next hang should be ended with an NMI from the host. On 2026-12-27 a test confirmed that this leaves a dump.
 
 Not covered: mstsc and FreeRDP for all of this, images and rich text on a real desktop, very large files.
 
@@ -190,6 +190,10 @@ Unit tests cover the geometry and the pointer that moves between monitors. A loc
 The capture starts again whenever the list of monitors changes. If Windows does not report the changes of one monitor, the picture is copied twice per second instead, whether it changed or not. On 2026-12-27 local tests ran the list and the common picture on the real desktop with its only monitor.
 
 To check on a computer with several monitors: the picture, clicks on each monitor, the pointer between them, different scaling, a monitor that is added or removed, the speed.
+
+## Next
+
+Two independent reviews found 40 points on 2026-12-27. The [remediation plan](remediation.md) lists them with their state and order. [ADR 0004](adr/0004-central-attempt-limit.md) proposes a central limit for login attempts, and the [architecture review](../ARCHITECTURE-REVIEW.md) what else could change. Neither is implemented.
 
 ## Research
 
@@ -217,3 +221,4 @@ The [Product Terms](README.md#contractual-limits) mention hosting a graphical in
 ## Decisions for the maintainer
 
 1. Qualified advice on the [RDS CAL clause](README.md#contractual-limits), before any use beyond the lab.
+2. The questions at the end of the [remediation plan](remediation.md#decisions-for-the-maintainer).

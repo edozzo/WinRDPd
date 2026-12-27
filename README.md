@@ -31,20 +31,26 @@ Log in from any RDP client with a Windows account that is an administrator or a 
 # As administrator. The same command updates an installed version and keeps its certificate.
 cargo run --locked --release -- install
 
-# Removes the service, its certificate and its log.
+# Removes the service and its whole directory.
 cargo run --locked --release -- uninstall
 ```
+
+**`C:\Program Files\WinRDPd` is reserved for the program.** It holds the program, the certificate with its key, and the log. `uninstall` deletes all of it, **also files that you put there yourself**. Keep nothing of your own in it, and do not replace it with a link to another directory.
 
 The installer needs `winrdpd.exe` and `winrdpd_login.dll` in the same directory. Windows loads the library into the login screen. The installer adds no firewall rule, but prints the command for one. Unlocking, logging in and Ctrl+Alt+Del need the Windows policy `SoftwareSASGeneration` for services. Many clients send it with Ctrl+Alt+End.
 
 Through the service, the clipboard works in both directions for text, images, HTML, rich text and files. The client hears what the session plays, if the computer has an output device and the Windows Audio service runs. The console changes to the largest resolution that fits the client window, until the client leaves. Several monitors appear as one picture and keep their resolution. That could only be tested in parts, because the test machine has one monitor.
 
-`install without-nla` is for clients that cannot use NLA. They then get a login form of WinRDPd over TLS. **Everybody who can reach the port sees that form**, and can hold the only connection for two minutes.
+`install without-nla` is for clients that cannot use NLA. They then get a login form of WinRDPd over TLS. **Everybody who can reach the port sees that form**, and can hold the only connection for two minutes, or longer with a client that stops reading ([WRDP-006](docs/remediation.md#evidence-gathered-on-2026-12-27)).
 
 The log is `private\log.txt` in the installation directory, readable only by administrators.
 
+Stopping the service can take up to 80 seconds, because it first locks a desktop that a login opened. Usually it takes less than one.
+
+The next command runs invasive tests. **Use a virtual machine and an account that serve no other purpose.** They change the console session, close programs of that user without saving, and have hung the test machine several times. Read the [procedure](docs/manual-tests.md) first.
+
 ```powershell
-# Checks the installed service with an account of your choice.
+# Checks the installed service with a test account.
 $env:WINRDPD_USER = "..."; $env:WINRDPD_PASSWORD = "..."
 cargo test --locked --test service -- --ignored --test-threads=1 --skip login_form
 ```
@@ -74,7 +80,7 @@ This needs a nightly toolchain and the AddressSanitizer runtime of Visual Studio
 .\fuzz\run.ps1 pre_auth -Seconds 60
 ```
 
-See the [decisions](docs/adr/0001-view-only-shadow-server.md), [technical assessment](docs/README.md), [roadmap](docs/roadmap.md), [threat model](docs/threat-model.md), [contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
+See the [decisions](docs/adr/0001-view-only-shadow-server.md), [technical assessment](docs/README.md), [roadmap](docs/roadmap.md), [remediation plan](docs/remediation.md), [compatibility](docs/compatibility.md), [accounts and policies](docs/windows-accounts.md), [architecture review](ARCHITECTURE-REVIEW.md), [threat model](docs/threat-model.md), [contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
 ## License
 
