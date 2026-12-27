@@ -2,7 +2,7 @@
 
 Status: 2026-12-27. Two independent reviews, by Codex and Grok, examined commit `21c2198` and reported 40 findings. Claude, who wrote part of the code, judged them. This page keeps the results. The reports themselves are working files and not part of the repository.
 
-**All lots are implemented on the branch `m4-capture-lock`**, except the points that the table calls open. The maintainer asked for this on 2026-12-27. "Live test open" means that automatic tests pass, but nothing was tried on an installed service.
+**All lots are implemented on the branch `m4-capture-lock`**, except the points that the table calls open. The maintainer asked for this on 2026-12-27. "Live test open" means that automatic tests pass, but the case of the finding was not tried on an installed service. The nine live tests passed on 2026-12-27 (see the [roadmap](roadmap.md)), but they cover normal use and not these cases.
 
 Results: **C** confirmed, **P** confirmed in part, **D** duplicate, **B** by design, **I** insufficient evidence, **F** false positive, **R** needs a test at run time. Priorities are those after the assessment, P1 the highest.
 
@@ -75,7 +75,7 @@ A-1 is an observation of Claude, not one of the 40: beyond 64 unanswered paste r
 - **Solution.** The duty ends only with a confirmed lock or a limit. See [ADR 0003](adr/0003-console-service.md#design). Three more ways to lose the duty were found while correcting it and closed too: an error while changing the session, a refused login while somebody was connected, and a failure of the supervisor.
 - **Alternatives.** Endless retries were refused, because a user who comes back much later would be locked out again and again. Ending the duty when another user appears was refused, because Windows can report the old session for a moment. Disconnecting the session when locking fails would be a strong last resort, but changes sessions, which can hang the test machine. It is a question for the maintainer.
 - **Tests.** Nine tests with a fake console and clock, and two of the lock state. With five old or wrong behaviors put back one at a time, one to five of these tests failed each time.
-- **Remaining risk.** Not run against an installed service. A crash of the service still loses the duty. The calls that change the session, inside `Entry::new`, have no automatic test, because they need a real console.
+- **Remaining risk.** On an installed service only the normal lock after a client left was seen, not a failed one and not a stop of the service during a login. A crash of the service still loses the duty. The calls that change the session, inside `Entry::new`, have no automatic test, because they need a real console.
 
 ## What the other lots changed
 

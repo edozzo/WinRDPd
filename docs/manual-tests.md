@@ -25,14 +25,15 @@ The test account must be used for nothing else.
 2. A local account used only for these tests, in Remote Desktop Users and not an administrator, that has logged in once.
 3. A console password that was checked recently. The tests lock the desktop.
 4. All work saved, no program open in either account.
-5. The maintainer at the host, with the command for an NMI ready. On Qubes in dom0: `sudo xl trigger <vm> nmi`. Windows then writes `C:\Windows\MEMORY.DMP`. This was checked on 2026-12-27.
-6. The version to test installed by the maintainer. Note the commit and the previous version.
+5. The maintainer at the host, with the commands of the [recovery](#recovery) ready.
+6. A fixed amount of memory for the virtual machine. On Qubes: `qvm-prefs <vm> memory 8000` and `qvm-prefs <vm> maxmem 0`, then a new start from dom0. See below for the reason.
+7. The version to test installed by the maintainer. Note the commit and the previous version.
 
-The virtual machine has hung five times during tests that changed sessions or unlocked the desktop. The cause is unknown, so expect it to happen again.
+The virtual machine has hung six times during tests that changed sessions or unlocked the desktop. The cause is not proven. The log of Xen shows that it ended two domains with "out of PoD memory", because Windows used more memory than the 1000 MB they had been given of the promised 8000. The sizes match the test machine, but the lines carry no time. With fixed memory no hang was seen in the few runs since, so expect that it can still happen.
 
 ## Test of the lock after lot 1
 
-Not run yet. Watch `private\log.txt` from an administrator console. Each step starts with the test user logged in once and the console showing the login or lock screen.
+Of these steps, the automatic series covers step 1 and a quick return without a check of the final lock at the console. The others were not run. Watch `private\log.txt` from an administrator console. Each step starts with the test user logged in once and the console showing the login or lock screen.
 
 | # | Step | Expected result |
 | --- | --- | --- |
@@ -58,7 +59,7 @@ Stop the whole series, not only the test, if:
 
 ## Recovery
 
-1. The virtual machine does not react: wait two minutes, send the NMI, wait for the restart, and keep the dump. Restart hard only if the NMI has no effect. Note the time and the last test.
+1. The virtual machine does not react: wait two minutes. Before a restart, save the output of `sudo xl list <vm>`, of `sudo xl vcpu-list <vm>` twice with ten seconds between, and of `sudo xl dmesg | tail -30` in dom0. Then restart hard. An NMI makes a healthy machine write a dump, but had no effect during a hang. Note the time and the last test.
 2. The desktop stayed open: lock it by hand, then keep the log.
 3. The service does not stop: wait 80 seconds, then `sc.exe query WinRDPd`. Only then end `winrdpd.exe` in the task manager, and lock the desktop by hand.
 4. The new version does not work: run the installer of the previous version, which keeps the certificate.

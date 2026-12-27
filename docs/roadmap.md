@@ -171,15 +171,15 @@ On 2026-12-26, with the installed service, TermService stopped, an IronRDP clien
 - Text went through the Run dialog and back.
 - A directory with a file of 3 MB was pasted into Explorer in 1.3 seconds. The client then read the last 2 MB of the file, which Explorer had copied.
 - The client heard 2.00 seconds of a tone of 440 Hz.
-- With `install without-nla`, the login form led to the desktop. Tested before the second hang below, not repeated since.
+- With `install without-nla`, the login form led to the desktop. Repeated on 2026-12-27.
 
 `tests/service.rs` repeats these. The tests for Ctrl+Alt+Del and for another user at the console passed in the same session.
 
-A later run on the same day had failures. The service took the desktop for locked before Windows had locked it, so a client that returned at once stayed at the lock screen. The tests for files and rich text failed that way. The one for images copied the whole canvas of Paint. Both causes are corrected, but the live tests have not been repeated since.
+A later run on the same day had failures. The service took the desktop for locked before Windows had locked it, so a client that returned at once stayed at the lock screen. The tests for files and rich text failed that way. The one for images copied the whole canvas of Paint. Both causes are corrected. **On 2026-12-27 all nine tests passed** on commit `806019b`, the one for Ctrl+Alt+Del and a new connection three times. The log shows a confirmed lock after every client that left by itself.
 
-**The virtual machine hung four times during such tests** that day, at 12:14, 13:35, 14:58 and 15:47, and needed a hard restart. It hung a fifth time later. The first three times a test had just moved the console to another session. The last time no session changed: the service had pressed Ctrl+Alt+Del to unlock the desktop. Windows still wrote events for two minutes after that, so at least a part of it kept running. There is no dump and the cause is unknown. The Qubes display agent was only waiting for a client, according to its log. The next hang should be ended with an NMI from the host. On 2026-12-27 a test confirmed that this leaves a dump.
+**The virtual machine hung four times during such tests** that day, at 12:14, 13:35, 14:58 and 15:47, and needed a hard restart. It hung twice more on 2026-12-27. The first three times a test had just moved the console to another session. The fourth time no session changed: the service had pressed Ctrl+Alt+Del to unlock the desktop. Windows still wrote events for two minutes after that, so at least a part of it kept running. The sixth hang, at 18:04 on 2026-12-27, also followed Ctrl+Alt+Del. There is no dump and the cause is not proven. A lack of memory at the host is suspected, see the [manual tests](manual-tests.md#requirements). The Qubes display agent was only waiting for a client, according to its log. An NMI from the host leaves a dump of a healthy machine, but had no effect during a hang.
 
-Not covered: mstsc and FreeRDP for all of this, images and rich text on a real desktop, very large files.
+Not covered: mstsc and FreeRDP for all of this, very large files.
 
 ### M11. Several monitors
 
@@ -193,7 +193,7 @@ To check on a computer with several monitors: the picture, clicks on each monito
 
 ## Next
 
-Two independent reviews found 40 points on 2026-12-27. The [remediation plan](remediation.md) lists them with their state. Almost all are corrected, including the central limit for login attempts of [ADR 0004](adr/0004-central-attempt-limit.md). What remains is a complete series of [manual tests](manual-tests.md) and the larger proposals of the [architecture review](../ARCHITECTURE-REVIEW.md), above all to keep the TLS key out of the network process.
+Two independent reviews found 40 points on 2026-12-27. The [remediation plan](remediation.md) lists them with their state. Almost all are corrected, including the central limit for login attempts of [ADR 0004](adr/0004-central-attempt-limit.md). The nine live tests passed. What remains are the steps by hand of the [manual tests](manual-tests.md) and the larger proposals of the [architecture review](../ARCHITECTURE-REVIEW.md), above all to keep the TLS key out of the network process.
 
 ## Research
 
