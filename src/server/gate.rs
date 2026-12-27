@@ -12,12 +12,14 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::Accounts;
+use super::connection::Connections;
 use crate::capture::Update;
 use crate::form::{Form, Step};
 use crate::input::{Action, Control};
 use crate::log::log;
 
-/// Strangers can hold the only connection for this long.
+/// Strangers can hold the only connection for this long. A client that does not read may not see
+/// the end of the form, and then [`super::LOGIN_LIMIT`] ends the connection.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
 /// For each connection. The limit for the address counts all of them.
 const TRIES: u32 = 3;
@@ -29,6 +31,7 @@ pub struct Gate {
     control: Control,
     failures: Arc<AtomicU32>,
     client: Arc<Mutex<Client>>,
+    connections: Connections,
 }
 
 #[derive(Default)]
@@ -40,12 +43,13 @@ struct Client {
 }
 
 impl Gate {
-    pub fn new(accounts: Arc<dyn Accounts>, control: Control) -> Self {
+    pub fn new(accounts: Arc<dyn Accounts>, control: Control, connections: Connections) -> Self {
         Self {
             accounts,
             control,
             failures: Arc::default(),
             client: Arc::default(),
+            connections,
         }
     }
 
@@ -81,6 +85,7 @@ impl Gate {
         if admitted {
             self.failures.fetch_sub(1, Ordering::Relaxed);
             self.client().is_admitted = true;
+            self.connections.served().logged_in();
         }
         admitted
     }

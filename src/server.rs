@@ -1,11 +1,12 @@
 //! RDP server that requires NLA and sends the desktop until the local user stops it.
 
 mod clipboard;
+mod connection;
 mod gate;
 mod sound;
 
 use std::error::Error;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -23,6 +24,7 @@ use ironrdp_server::{
 };
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
@@ -36,11 +38,14 @@ use crate::log::log;
 use crate::pointer::{Pixels, Pointer};
 use crate::viewing::{Permission, Request};
 pub use clipboard::Clipboard;
+use connection::{Connection, Connections, Listener};
 use gate::Gate;
 pub use sound::Sound;
 
 pub const USERNAME: &str = "winrdpd";
 const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Without NLA, from the arrival to the login. Longer than the form lasts, whose end is friendlier.
+const LOGIN_LIMIT: Duration = Duration::from_secs(150);
 
 /// 32 symbols that are hard to confuse, so that each random byte gives exactly five bits.
 const PASSWORD_SYMBOLS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
@@ -118,8 +123,8 @@ where
         .build()
         .map_err(Into::into)
         .and_then(|runtime| {
-            let mut server = build(address, login, identity, requests, screen, control)?;
-            tokio::task::LocalSet::new().block_on(&runtime, server.rdp.run())?;
+            let server = build(address, login, identity, requests, screen, control)?;
+            tokio::task::LocalSet::new().block_on(&runtime, server.run())?;
             Ok(())
         });
     // The error crosses a thread boundary, which the boxed type does not allow.
@@ -197,9 +202,19 @@ pub type Resize = Arc<dyn Fn(u32, u32) + Send + Sync>;
 
 struct Server {
     rdp: RdpServer,
+    listener: TcpListener,
+    connections: Connections,
     /// Raw subject public key of the TLS certificate, which tests pin.
     #[cfg_attr(not(test), expect(dead_code, reason = "tests observe this field"))]
     public_key: Vec<u8>,
+}
+
+impl Server {
+    async fn run(self) -> Result<(), Box<dyn Error>> {
+        let mut rdp = self.rdp;
+        let mut listener = Listener::new(self.listener, self.connections)?;
+        Ok(rdp.serve(&mut listener).await?)
+    }
 }
 
 fn build<S, C>(
@@ -224,6 +239,8 @@ where
         .with_no_client_auth()
         .with_single_cert(vec![CertificateDer::from(identity.certificate)], key.into())?;
 
+    let listener = TcpListener::bind(address)?;
+    let connections = Connections::default();
     let size = checked_size((screen.size)()?).ok_or("unsupported display size")?;
     let (peer, viewer) = watch::channel(None);
     // The handle exists only once the server that owns the display is built.
@@ -235,7 +252,11 @@ where
     let clipboard = screen.clipboard.clone();
     let sound = screen.sound.clone();
     let gate = match &login {
-        Login::Form(accounts) => Some(Gate::new(Arc::clone(accounts), control.clone())),
+        Login::Form(accounts) => Some(Gate::new(
+            Arc::clone(accounts),
+            control.clone(),
+            connections.clone(),
+        )),
         _ => None,
     };
     let screen = Screen {
@@ -254,7 +275,7 @@ where
         sound: screen.sound,
     };
     let tls = TlsAcceptor::from(Arc::new(tls));
-    let builder = RdpServer::builder().with_addr(address);
+    let builder = RdpServer::builder().with_addr(listener.local_addr()?);
     let builder = match &login {
         Login::Form(_) => builder.with_tls(tls),
         _ => builder.with_hybrid(tls, public_key.clone()),
@@ -269,6 +290,7 @@ where
             control,
             disconnect: Arc::clone(&disconnect),
             resized: resized.clone(),
+            connections: connections.clone(),
         })
         // Without optional codecs, updates use the baseline lossless bitmap encoding.
         .with_bitmap_codecs(BitmapCodecs::default())
@@ -277,7 +299,8 @@ where
         .with_negotiation_timeout(NEGOTIATION_TIMEOUT)
         .with_cliprdr_factory(clipboard.map(|clipboard| Box::new(clipboard) as _))
         .with_sound_factory(sound.map(|sound| Box::new(sound) as _))
-        .with_connection_handler(Some(Box::new(Connections {
+        .with_connection_handler(Some(Box::new(Handler {
+            connections: connections.clone(),
             peer,
             resized,
             attempts: Attempts::default(),
@@ -313,11 +336,17 @@ where
             rdp.set_credential_validator(Some(Arc::new(gate)));
         }
     }
-    Ok(Server { rdp, public_key })
+    Ok(Server {
+        rdp,
+        listener,
+        connections,
+        public_key,
+    })
 }
 
 /// Remembers the current peer and prints outcomes. Credentials never reach these callbacks.
-struct Connections {
+struct Handler {
+    connections: Connections,
     peer: watch::Sender<Option<SocketAddr>>,
     resized: Resized,
     attempts: Attempts,
@@ -331,14 +360,16 @@ struct Connections {
     gate: Option<Gate>,
 }
 
-impl ConnectionHandler for Connections {
+impl ConnectionHandler for Handler {
     fn on_accept(&mut self, peer: SocketAddr) -> bool {
+        let connection = self.connections.serve_latest();
         if let Some(gate) = self.gate.clone() {
             // With NLA the login itself is refused, and the client learns why.
             if self.logon_refusal(peer).is_some() {
                 return false;
             }
             gate.reset();
+            connection.must_log_in_within(LOGIN_LIMIT);
         }
         self.peer.send_replace(Some(peer));
         self.tried.store(false, Ordering::Relaxed);
@@ -423,6 +454,7 @@ struct Display<S, C> {
     control: Control,
     disconnect: Arc<OnceLock<ErrorInfoDisconnectHandle>>,
     resized: Resized,
+    connections: Connections,
 }
 
 #[async_trait::async_trait]
@@ -461,6 +493,7 @@ where
                     size: self.size,
                     frames: old.frames,
                     waiting: old.waiting,
+                    _end: old._end,
                 }
             }
             None => {
@@ -469,6 +502,7 @@ where
                 let _ = self.requests.send(request);
                 Live {
                     input: self.control.begin(permission.clone(), self.size),
+                    _end: End::follow(permission.clone(), self.connections.served()),
                     permission,
                     size: self.size,
                     frames: None,
@@ -511,6 +545,37 @@ struct Live {
     frames: Option<mpsc::Receiver<Update>>,
     /// The first image of a new size.
     waiting: Option<Frame>,
+    _end: End,
+}
+
+/// Limits the time of the connection as soon as the permission ends or this is dropped. The server
+/// may not notice either of them while it waits for a client that does not read.
+struct End {
+    connection: Arc<Connection>,
+    watcher: JoinHandle<()>,
+}
+
+impl End {
+    fn follow(mut permission: Permission, connection: Arc<Connection>) -> Self {
+        let watcher = tokio::spawn({
+            let connection = Arc::clone(&connection);
+            async move {
+                permission.ended().await;
+                connection.end();
+            }
+        });
+        Self {
+            connection,
+            watcher,
+        }
+    }
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.watcher.abort();
+        self.connection.end();
+    }
 }
 
 /// Holds the session between the last image of the old size and the first of the new one.

@@ -90,7 +90,7 @@ async fn viewer_clicks_and_types_on_the_real_desktop() {
     };
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let control = Control::new(input::send);
-    let mut server = build(
+    let server = build(
         address,
         Login::Password(password.clone()),
         Identity::new().unwrap(),
@@ -99,14 +99,14 @@ async fn viewer_clicks_and_types_on_the_real_desktop() {
         control,
     )
     .unwrap();
-    let handle = server.rdp.handle().clone();
+    let address = server.listener.local_addr().unwrap();
+    let public_key = server.public_key.clone();
     let client = async {
-        let address = handle.local_addr().await.unwrap().unwrap();
         let size = DesktopSize {
             width: 800,
             height: 600,
         };
-        let mut client = Client::log_in(address, &server.public_key, USERNAME, &password, size)
+        let mut client = Client::log_in(address, &public_key, USERNAME, &password, size)
             .await
             .unwrap();
         let mut viewing = Viewing::new();
@@ -147,7 +147,7 @@ async fn viewer_clicks_and_types_on_the_real_desktop() {
     tokio::task::LocalSet::new()
         .run_until(timeout(TEST_TIMEOUT, async {
             tokio::select! {
-                result = server.rdp.run() => panic!("server stopped early: {result:?}"),
+                result = server.run() => panic!("server stopped early: {result:?}"),
                 () = client => {}
             }
         }))

@@ -31,6 +31,7 @@ struct Lab {
     /// Input that would have reached Windows.
     actions: Arc<std::sync::Mutex<Vec<Action>>>,
     address: SocketAddr,
+    connections: Connections,
     password: String,
     public_key: Vec<u8>,
     requests: std::sync::mpsc::Receiver<Request>,
@@ -173,7 +174,7 @@ async fn with_login(login: Login, password: String, scenario: impl AsyncFnOnce(L
     let actions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = Arc::clone(&actions);
     let control = Control::new(move |new| log.lock().unwrap().extend_from_slice(new));
-    let mut server = build(
+    let server = build(
         address,
         login,
         Identity::new().unwrap(),
@@ -182,13 +183,16 @@ async fn with_login(login: Login, password: String, scenario: impl AsyncFnOnce(L
         control,
     )
     .unwrap();
-    let handle = server.rdp.handle().clone();
+    let address = server.listener.local_addr().unwrap();
+    let public_key = server.public_key.clone();
+    let connections = server.connections.clone();
     let client = async {
         scenario(Lab {
             actions,
-            address: handle.local_addr().await.unwrap().unwrap(),
+            address,
+            connections,
             password,
-            public_key: server.public_key,
+            public_key,
             requests,
             captures,
             sizes,
@@ -203,7 +207,7 @@ async fn with_login(login: Login, password: String, scenario: impl AsyncFnOnce(L
     tokio::task::LocalSet::new()
         .run_until(timeout(TEST_TIMEOUT, async {
             tokio::select! {
-                result = server.rdp.run() => panic!("server stopped early: {result:?}"),
+                result = server.run() => panic!("server stopped early: {result:?}"),
                 () = client => {}
             }
         }))
@@ -260,6 +264,44 @@ async fn stopping_and_locking_disconnect_the_viewer() {
             end(&mut viewing);
             wait_for_disconnect(&mut client).await;
         }
+    })
+    .await;
+}
+
+/// Waits until another client can log in.
+async fn wait_for_a_free_place(lab: &Lab, limit: Duration) {
+    timeout(limit, lab.connect())
+        .await
+        .expect("the place is still taken");
+}
+
+#[tokio::test]
+async fn stopping_frees_the_place_even_if_the_client_does_not_read() {
+    with_server(async |lab| {
+        let mut client = lab.connect().await;
+        let mut viewing = lab.admit().await;
+        see_picture(&mut client).await;
+        // Images that nobody reads, until the server is stuck.
+        let images = lab.frames.lock().unwrap().clone().unwrap();
+        let mut color = 0_u8;
+        while let Ok(sent) = timeout(Duration::from_secs(1), {
+            let mut frame = picture(SIZE);
+            // Noise, which no encoding makes small.
+            for (index, byte) in frame.pixels.iter_mut().enumerate() {
+                color = color
+                    .wrapping_mul(31)
+                    .wrapping_add(index as u8 ^ (index >> 8) as u8);
+                *byte = color;
+            }
+            images.send(Update::Image(frame))
+        })
+        .await
+        {
+            assert!(sent.is_ok());
+        }
+        viewing.stop();
+        wait_for_a_free_place(&lab, Duration::from_secs(8)).await;
+        drop(client);
     })
     .await;
 }
@@ -340,6 +382,7 @@ async fn image_already_waiting_is_not_sent_after_the_user_stopped() {
     let control = Control::new(|_| {});
     let mut updates = Updates {
         live: Some(Live {
+            _end: End::follow(permission.clone(), Arc::default()),
             input: control.begin(permission.clone(), size),
             permission,
             size,
@@ -758,8 +801,10 @@ async fn client_without_nla_sees_the_desktop_only_after_the_form() {
         assert_eq!(lab.captures(), 0);
         assert!(lab.actions.lock().unwrap().is_empty());
 
+        assert!(lab.connections.served().waits_for_login());
         type_line(&mut client, "right").await;
         see_picture(&mut client).await;
+        assert!(!lab.connections.served().waits_for_login());
         assert_eq!(lab.captures(), 1);
         type_line(&mut client, "").await;
         let enter = Held::Key {
