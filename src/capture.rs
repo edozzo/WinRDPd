@@ -10,7 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use windows::Win32::Foundation::HMODULE;
@@ -50,6 +50,8 @@ pub const BYTES_PER_PIXEL: usize = 4;
 const FRAME_TIMEOUT_MS: u32 = 250;
 /// For each of several monitors, which wait one after the other.
 const SHORT_TIMEOUT_MS: u32 = 15;
+/// How often to copy the picture when a monitor does not report its changes.
+const BLIND_INTERVAL: Duration = Duration::from_millis(500);
 /// At most 20 images per second, to leave the processor to the local user.
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -212,6 +214,8 @@ pub struct Duplicator {
     outputs: Vec<Output>,
     /// Whether the images of the only output show everything there is to see, as it is seen.
     is_only: bool,
+    /// When the picture was last copied, if a monitor does not report its changes.
+    blind_since: Option<Cell<Instant>>,
     pointers: RefCell<Pointers>,
 }
 
@@ -233,12 +237,13 @@ impl Duplicator {
         }
         let is_only = found.len() == 1;
         let mut outputs = Vec::new();
+        let mut blind_since = None;
         for (adapter, output) in found {
             match Output::new(&adapter, &output) {
                 Ok(output) => outputs.push(output),
-                // Its changes appear together with those of the others.
                 Err(error) if error.code() == DXGI_ERROR_UNSUPPORTED && !is_only => {
                     log("Windows does not report the changes of one monitor");
+                    blind_since = Some(Cell::new(Instant::now()));
                 }
                 Err(error) => return Err(error),
             }
@@ -252,6 +257,7 @@ impl Duplicator {
         Ok(Self {
             outputs,
             is_only,
+            blind_since,
             pointers,
         })
     }
@@ -276,8 +282,13 @@ impl Duplicator {
                 changes.pointer = pointer.or(changes.pointer);
             }
         }
+        let is_overdue = |since: &Cell<Instant>| since.get().elapsed() >= BLIND_INTERVAL;
+        has_new_image |= self.blind_since.as_ref().is_some_and(is_overdue);
         if has_new_image && changes.image.is_none() {
             changes.image = Some(snapshot()?);
+            if let Some(since) = &self.blind_since {
+                since.set(Instant::now());
+            }
         }
         Ok(changes)
     }
@@ -620,6 +631,35 @@ mod tests {
             .collect();
         assert!(right == part.pixels);
         assert!(!is_uniform(&part), "blank image");
+    }
+
+    /// Treats the only monitor as one of several, whose picture GDI copies.
+    #[test]
+    #[ignore = "needs an unlocked interactive desktop"]
+    fn several_monitors_are_copied_as_one_picture() {
+        let mut duplicator = Duplicator::new().unwrap();
+        duplicator.is_only = false;
+        let wait = |duplicator: &Duplicator| {
+            let start = Instant::now();
+            while start.elapsed() < 4 * BLIND_INTERVAL {
+                if let Some(frame) = duplicator.next().unwrap().image {
+                    return Some(frame);
+                }
+            }
+            None
+        };
+        let is_whole = |frame: Frame| {
+            assert_eq!((frame.width, frame.height), display::size().unwrap());
+            assert!(!is_uniform(&frame), "blank image");
+        };
+        is_whole(wait(&duplicator).expect("no first image"));
+
+        // As if no monitor reported its changes.
+        duplicator.outputs.clear();
+        assert!(wait(&duplicator).is_none());
+        duplicator.blind_since = Some(Cell::new(Instant::now()));
+        is_whole(wait(&duplicator).expect("the picture stands still"));
+        assert!(duplicator.next().unwrap().image.is_none(), "too early");
     }
 
     /// Needs an unlocked desktop, which a build machine may not have. Pixels are not printed.

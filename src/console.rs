@@ -71,6 +71,7 @@ fn show(mut output: File, switches: &Receiver<bool>) -> std::io::Result<()> {
     let mut duplicator: Option<Duplicator> = None;
     let mut last_error = None;
     let mut size = None;
+    let mut monitors = Vec::new();
     loop {
         let wait = if capturing { Duration::ZERO } else { RETRY };
         match switches.recv_timeout(wait) {
@@ -88,9 +89,12 @@ fn show(mut output: File, switches: &Receiver<bool>) -> std::io::Result<()> {
                 duplicator = None;
             }
             let new_size = display::size()?;
-            // Another monitor may have come, which no duplicator watches yet.
-            if size.is_some_and(|size| size != new_size) {
+            // Another monitor may have come, which no duplicator watches yet. The size does not tell,
+            // because the new one may fit into the area of the others.
+            let new_monitors = display::monitors();
+            if monitors != new_monitors {
                 duplicator = None;
+                monitors = new_monitors;
             }
             if !capturing {
                 return Ok((new_size, Changes::default()));

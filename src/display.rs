@@ -59,7 +59,8 @@ fn has_several_monitors() -> bool {
     unsafe { GetSystemMetrics(SM_CMONITORS) > 1 }
 }
 
-fn monitors() -> Vec<Area> {
+/// The area of each monitor, in the order of Windows.
+pub fn monitors() -> Vec<Area> {
     (0..DEVICE_LIMIT)
         .map_while(|index| {
             let mut device = DISPLAY_DEVICEW {
@@ -195,6 +196,22 @@ mod tests {
             None
         );
         assert_eq!(surrounding(&[]), None);
+    }
+
+    /// Otherwise the list is only used with several monitors, which a test machine may not have.
+    #[test]
+    #[ignore = "needs an interactive desktop"]
+    fn list_of_monitors_matches_the_desktop() {
+        let monitors = monitors();
+        // SAFETY: the function has no preconditions.
+        let count = unsafe { GetSystemMetrics(SM_CMONITORS) };
+        assert_eq!(monitors.len(), count as usize);
+        assert_eq!(surrounding(&monitors), Some(area().unwrap()));
+        assert!(
+            monitors
+                .iter()
+                .any(|monitor| (monitor.x, monitor.y) == (0, 0))
+        );
     }
 
     #[test]

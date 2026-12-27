@@ -187,6 +187,8 @@ Not covered: mstsc and FreeRDP for all of this, images and rich text on a real d
 
 Unit tests cover the geometry and the pointer that moves between monitors. A local test copied a part of the real desktop that does not start at its corner. With one monitor the images take the same way as before.
 
+The capture starts again whenever the list of monitors changes. If Windows does not report the changes of one monitor, the picture is copied twice per second instead, whether it changed or not. On 2026-12-27 local tests ran the list and the common picture on the real desktop with its only monitor.
+
 To check on a computer with several monitors: the picture, clicks on each monitor, the pointer between them, different scaling, a monitor that is added or removed, the speed.
 
 ## Research
