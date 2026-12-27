@@ -493,12 +493,25 @@ impl Output {
         let (width, height) = (description.Width, description.Height);
         let pixels = mapped_len(width, height, mapped.RowPitch)
             .filter(|_| !mapped.pData.is_null())
-            .map(|length| {
-                // SAFETY: a successful Map exposes `height` rows spaced by `RowPitch`, and
-                // `length` stops at the last pixel. The slice is dropped before Unmap.
-                let mapped_rows =
-                    unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), length) };
-                without_padding(mapped_rows, width, mapped.RowPitch)
+            .map(|_| {
+                let row_length = width as usize * BYTES_PER_PIXEL;
+                let mut pixels = Vec::with_capacity(row_length * height as usize);
+                for row in 0..height as usize {
+                    // SAFETY: a successful Map exposes `height` rows spaced by `RowPitch`, which
+                    // `mapped_len` checked. The slice covers only the pixels, because nothing says
+                    // what is behind them, and it is dropped before Unmap.
+                    let row = unsafe {
+                        std::slice::from_raw_parts(
+                            mapped
+                                .pData
+                                .cast::<u8>()
+                                .add(row * mapped.RowPitch as usize),
+                            row_length,
+                        )
+                    };
+                    pixels.extend_from_slice(row);
+                }
+                pixels
             });
         // SAFETY: the subresource was mapped above and no borrow of it remains.
         unsafe { self.context.Unmap(&staging, 0) };
@@ -550,16 +563,6 @@ fn mapped_len(width: u32, height: u32, row_pitch: u32) -> Option<usize> {
     pitch.checked_mul(full_rows)?.checked_add(row)
 }
 
-/// Copies the rows of a buffer whose geometry [`mapped_len`] accepted.
-fn without_padding(rows: &[u8], width: u32, row_pitch: u32) -> Vec<u8> {
-    let row_length = width as usize * BYTES_PER_PIXEL;
-    let mut pixels = Vec::with_capacity(rows.len());
-    for row in rows.chunks(row_pitch as usize) {
-        pixels.extend_from_slice(&row[..row_length]);
-    }
-    pixels
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,13 +578,6 @@ mod tests {
         assert_eq!(mapped_len(0, 3, 16), None);
         assert_eq!(mapped_len(2, 0, 16), None);
         assert_eq!(mapped_len(5, 3, 16), None);
-    }
-
-    #[test]
-    fn row_padding_is_removed() {
-        // Two rows of one pixel, with four bytes of padding after the first.
-        let rows = [1, 2, 3, 4, 9, 9, 9, 9, 5, 6, 7, 8];
-        assert_eq!(without_padding(&rows, 1, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]

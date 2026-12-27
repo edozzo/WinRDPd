@@ -506,7 +506,9 @@ impl IStream_Impl for Stream_Impl {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::Com::IAgileObject;
+    use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
     use windows::core::Interface as _;
 
     use super::*;
@@ -549,6 +551,28 @@ mod tests {
             // Without a size only an empty answer tells the end.
             assert_eq!(questions.get(), if size.is_some() { 2 } else { 3 });
         }
+    }
+
+    /// Callers take the count, not the result, as the end of a file.
+    #[test]
+    fn short_read_at_the_end_is_reported_as_windows_does() {
+        // SAFETY: a null handle asks Windows for new memory, which the stream frees.
+        let windows = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }.unwrap();
+        let (own, _) = stream(Some(4), vec![1; 4]);
+        let own: IStream = own.into();
+        let mut results = Vec::new();
+        for stream in [windows, own] {
+            let mut read = 0;
+            let mut buffer = [1_u8; 10];
+            // SAFETY: the buffer and the count are live locals. Only the first stream can be written.
+            unsafe {
+                let _ = stream.Write(buffer.as_ptr().cast(), 4, None);
+                stream.Seek(0, STREAM_SEEK_SET, None).unwrap();
+                let result = stream.Read(buffer.as_mut_ptr().cast(), 10, Some(&mut read));
+                results.push((result, read));
+            }
+        }
+        assert_eq!(results, [(S_OK, 4); 2]);
     }
 
     #[test]
