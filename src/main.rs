@@ -17,6 +17,7 @@ mod input;
 mod ipc;
 mod log;
 mod network;
+mod outbox;
 mod pointer;
 mod server;
 mod service;
@@ -89,7 +90,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("network") => {
             log_panics();
-            network::run(ADDRESS).inspect_err(|error| log::log(&format!("ended: {error}")))
+            network::run(ADDRESS)
         }
         Some("session") => {
             log_panics();

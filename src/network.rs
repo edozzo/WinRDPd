@@ -13,9 +13,10 @@ use std::net::SocketAddr;
 use std::os::windows::io::{FromRawHandle as _, RawHandle};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc as sync_mpsc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ironrdp_server::Credentials;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::capture::Update;
@@ -25,15 +26,24 @@ use crate::ipc::{
     ToSession,
 };
 use crate::log::{log, set_sink};
+use crate::outbox::Outbox;
 use crate::server::{self, Accounts, Clipboard, Identity, Login, Screen, Sound};
+use crate::share::CONTENT_LIMIT;
 use crate::viewing::{Request, Viewing};
 
 /// Used until the first helper reports the real size. A later image corrects it.
 const FALLBACK_SIZE: (u32, u32) = (1024, 768);
+/// In bytes, for the service and for the console helper. Thousands of movements of the mouse.
+const WAITING_ORDERS: usize = 64 * 1024;
+/// How long the last messages may take to reach the service.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+/// How often a waiting image looks whether the client took the one before.
+const VIEWER_PAUSE: Duration = Duration::from_millis(2);
 
 pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
-    let (mut input, output) = crate::standard_pipes()?;
-    let output = Arc::new(Mutex::new(output));
+    let (input, output) = crate::standard_pipes()?;
+    let output = Arc::new(Outbox::new(output, WAITING_ORDERS));
+    let _last_words = LastWords(Arc::clone(&output));
     set_sink({
         let output = Arc::clone(&output);
         move |message| {
@@ -41,6 +51,19 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
             let _ = tell_service(&output, &FromNetwork::Log(ipc::shortened(message)));
         }
     });
+    serve(address, input, output).inspect_err(|error| log(&format!("ended: {error}")))
+}
+
+/// Lets the service read why this process ends.
+struct LastWords(Arc<Outbox>);
+
+impl Drop for LastWords {
+    fn drop(&mut self) {
+        self.0.settle(LAST_WORDS);
+    }
+}
+
+fn serve(address: SocketAddr, mut input: File, output: Arc<Outbox>) -> Result<(), Box<dyn Error>> {
     let ToNetwork::Settings {
         certificate,
         key,
@@ -145,7 +168,7 @@ pub fn run(address: SocketAddr) -> Result<(), Box<dyn Error>> {
 
 /// Asks the service, because this process has no right to look into accounts.
 struct ServiceAccounts {
-    output: Arc<Mutex<File>>,
+    output: Arc<Outbox>,
     /// The number of the last login, and the answers of the service.
     answers: AsyncMutex<(u32, mpsc::Receiver<(u32, bool)>)>,
 }
@@ -192,9 +215,16 @@ unsafe fn adopt(handle: u64) -> File {
     unsafe { File::from_raw_handle(handle as usize as RawHandle) }
 }
 
-fn tell_service(output: &Mutex<File>, message: &FromNetwork) -> io::Result<()> {
-    let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
-    ipc::send(&mut *output, message)
+fn tell_service(output: &Outbox, message: &FromNetwork) -> io::Result<()> {
+    let result = output.send(message);
+    if let Err(error) = &result
+        && error.kind() == io::ErrorKind::WouldBlock
+    {
+        // The service does not read. Losing a message could leave a desktop open, while the end of
+        // this process ends every session.
+        std::process::exit(1);
+    }
+    result
 }
 
 /// Admits everybody who logged in. Unlike the program that a user starts, the service must work
@@ -215,7 +245,9 @@ struct State {
     size: Option<(u32, u32)>,
     /// The size of the current client, which every new helper must learn.
     wanted: Option<(u32, u32)>,
-    input: Option<File>,
+    input: Option<Outbox>,
+    /// Counts the helpers, so that an old one shows nothing after the next came.
+    helper: u32,
     /// Where updates go while a client watches.
     viewer: Option<mpsc::Sender<Update>>,
     /// Set until the next login, so that a client cannot start late.
@@ -229,7 +261,9 @@ impl Console {
 
     fn attach(&self, mut images: File, input: File) {
         let mut state = self.state();
-        state.input = Some(input);
+        state.input = Some(Outbox::new(input, WAITING_ORDERS));
+        state.helper = state.helper.wrapping_add(1);
+        let helper = state.helper;
         if let Some((width, height)) = state.wanted {
             state.tell(&ToConsole::Fit(width, height));
         }
@@ -247,29 +281,38 @@ impl Console {
             while let Ok(message) = ipc::receive(&mut images) {
                 match message {
                     FromConsole::Size(width, height) => {
-                        console.state().size = Some((width, height))
+                        let mut state = console.state();
+                        if state.helper == helper {
+                            state.size = Some((width, height));
+                        }
                     }
-                    FromConsole::Image(frame) => console.show(Update::Image(frame)),
-                    FromConsole::Pointer(pointer) => console.show(Update::Pointer(pointer)),
+                    FromConsole::Image(frame) => console.show(helper, Update::Image(frame)),
+                    FromConsole::Pointer(pointer) => console.show(helper, Update::Pointer(pointer)),
                 }
             }
         });
     }
 
     /// Waits while the viewer is busy, which slows down the helper instead of filling memory.
-    fn show(&self, update: Update) {
-        // Not in the condition below, which would hold the lock while waiting.
-        let viewer = self.state().viewer.clone();
-        if let Some(viewer) = viewer
-            && viewer.blocking_send(update).is_ok()
-        {
-            return;
-        }
-        let mut state = self.state();
-        // A new viewer may have arrived in the meantime.
-        if state.viewer.as_ref().is_none_or(mpsc::Sender::is_closed) {
-            state.viewer = None;
-            state.tell(&ToConsole::Capture(false));
+    /// Looks again and again, because the helper or the viewer may change while it waits.
+    fn show(&self, helper: u32, mut update: Update) {
+        loop {
+            let mut state = self.state();
+            if state.helper != helper {
+                return;
+            }
+            let sent = state.viewer.as_ref().map(|viewer| viewer.try_send(update));
+            update = match sent {
+                Some(Ok(())) => return,
+                Some(Err(TrySendError::Full(update))) => update,
+                Some(Err(TrySendError::Closed(_))) | None => {
+                    state.viewer = None;
+                    state.tell(&ToConsole::Capture(false));
+                    return;
+                }
+            };
+            drop(state);
+            thread::sleep(VIEWER_PAUSE);
         }
     }
 
@@ -306,10 +349,11 @@ impl Console {
 
 impl State {
     fn tell(&mut self, message: &ToConsole) {
-        if let Some(input) = &mut self.input
-            && ipc::send(input, message).is_err()
+        if let Some(input) = &self.input
+            && input.send(message).is_err()
         {
-            // The helper ended, and the service is about to send another one.
+            // The helper ended, or it stands still and will end once it reads again. Then the
+            // service sends another one.
             self.input = None;
         }
     }
@@ -317,44 +361,70 @@ impl State {
 
 /// The current process of the user. Clones share it.
 #[derive(Clone, Default)]
-struct Session(Arc<Mutex<Pipe>>);
+struct Session {
+    pipe: Arc<Mutex<Pipe>>,
+    /// Held while a message of the process is passed on, so that a process that was replaced
+    /// changes nothing any more. Always taken before all other locks.
+    delivery: Arc<Mutex<()>>,
+}
 
 #[derive(Default)]
 struct Pipe {
-    input: Option<File>,
+    input: Option<Outbox>,
     /// Counts the processes, so that the end of an old one does not affect the next.
     number: u32,
 }
 
 impl Session {
     fn pipe(&self) -> MutexGuard<'_, Pipe> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.pipe.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns nothing if the process with this number was replaced.
+    fn deliver(&self, number: u32) -> Option<MutexGuard<'_, ()>> {
+        let delivery = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.pipe().number == number).then_some(delivery)
     }
 
     fn attach(&self, mut messages: File, input: File, clipboard: &Clipboard, sound: &Sound) {
+        let delivery = self.delivery.lock().unwrap_or_else(PoisonError::into_inner);
         let mut pipe = self.pipe();
-        pipe.input = Some(input);
+        pipe.input = Some(Outbox::new(input, CONTENT_LIMIT));
         pipe.number = pipe.number.wrapping_add(1);
         let number = pipe.number;
         drop(pipe);
         // What the client still expects from the process before.
         clipboard.desktop_ended();
+        drop(delivery);
         // Ends with its process. Must read before anything is sent below: the process sends its
         // own clipboard first, and both sides would wait forever if neither read.
         thread::spawn({
             let (session, clipboard, sound) = (self.clone(), clipboard.clone(), sound.clone());
             move || {
                 while let Ok(message) = ipc::receive(&mut messages) {
-                    match message {
+                    let Some(delivery) = session.deliver(number) else {
+                        return;
+                    };
+                    let sent = match message {
                         FromSession::Share(message) => clipboard.receive(message),
-                        FromSession::Sound(samples) => sound.receive(samples),
-                        FromSession::Log(line) => log(&format!("session: {line}")),
+                        FromSession::Sound(samples) => {
+                            sound.receive(samples);
+                            None
+                        }
+                        FromSession::Log(line) => {
+                            log(&format!("session: {line}"));
+                            None
+                        }
+                    };
+                    drop(delivery);
+                    // A slow client slows down the process instead of filling memory. An error
+                    // means that the client left.
+                    if let Some(sent) = sent {
+                        let _ = sent.blocking_recv();
                     }
                 }
-                let mut pipe = session.pipe();
-                if pipe.number == number {
-                    pipe.input = None;
-                    drop(pipe);
+                if let Some(_delivery) = session.deliver(number) {
+                    session.pipe().input = None;
                     clipboard.desktop_ended();
                 }
             }
@@ -365,10 +435,16 @@ impl Session {
 
     /// Returns whether there is a process that gets the message.
     fn tell(&self, message: &ToSession) -> bool {
-        self.pipe()
+        let mut pipe = self.pipe();
+        let told = pipe
             .input
-            .as_mut()
-            .is_some_and(|input| ipc::send(input, message).is_ok())
+            .as_ref()
+            .is_some_and(|input| input.send(message).is_ok());
+        if !told {
+            // As for the console.
+            pipe.input = None;
+        }
+        told
     }
 
     fn close(&self) {
@@ -490,6 +566,50 @@ mod tests {
     }
 
     #[test]
+    fn replaced_helper_shows_nothing_more() {
+        let console = Console::default();
+        let (_input, mut output) = helper(&console);
+        let mut frames = console.capture();
+        // The second one waits, because the viewer took none.
+        for value in [1, 2] {
+            ipc::send(&mut output, &image(value)).unwrap();
+        }
+        thread::sleep(Duration::from_millis(100));
+        let (_new_input, mut new_output) = helper(&console);
+        assert_eq!(color(&mut frames), [1; 4]);
+        ipc::send(&mut new_output, &image(3)).unwrap();
+        assert_eq!(color(&mut frames), [3; 4]);
+        let _ = ipc::send(&mut output, &image(4));
+        ipc::send(&mut new_output, &image(5)).unwrap();
+        assert_eq!(color(&mut frames), [5; 4]);
+    }
+
+    #[test]
+    fn helper_that_does_not_read_delays_nobody() {
+        let console = Console::default();
+        let (mut input, _output) = helper(&console);
+        let start = Instant::now();
+        let actions = vec![Action::MoveTo(1, 1); ACTIONS_PER_MESSAGE];
+        for _ in 0..1000 {
+            console.tell(&ToConsole::Input(actions.clone()));
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(console.state().input.is_none());
+        // Its pipe ends, and with it the helper.
+        while ipc::receive::<ToConsole>(&mut input).is_ok() {}
+    }
+
+    #[test]
+    fn replaced_process_of_the_user_changes_nothing() {
+        let session = Session::default();
+        session.pipe().number = 1;
+        assert!(session.deliver(1).is_some());
+        session.pipe().number = 2;
+        assert!(session.deliver(1).is_none());
+        assert!(session.deliver(2).is_some());
+    }
+
+    #[test]
     fn every_helper_learns_the_size_of_the_client() {
         let console = Console::default();
         console.fit(800, 600);
@@ -550,7 +670,7 @@ mod tests {
         // Stays open, so only the refusal to send can end the wait.
         let (_answer, answers) = mpsc::channel(1);
         let accounts = ServiceAccounts {
-            output: Arc::new(Mutex::new(OwnedHandle::from(output).into())),
+            output: Arc::new(Outbox::new(output, WAITING_ORDERS)),
             answers: AsyncMutex::new((0, answers)),
         };
         let credentials = Credentials {

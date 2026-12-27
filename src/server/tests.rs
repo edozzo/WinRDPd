@@ -526,7 +526,8 @@ async fn answer_read(lab: &Lab, expected: (u32, u32, u64, u32), answer: Option<&
         {
             assert_eq!((list, index, position, length), expected);
             let bytes = answer.map(<[u8]>::to_vec);
-            return lab.clipboard.receive(Share::Content { id, bytes });
+            lab.clipboard.receive(Share::Content { id, bytes });
+            return;
         }
         sleep(Duration::from_millis(10)).await;
     }

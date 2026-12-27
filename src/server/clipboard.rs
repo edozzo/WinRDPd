@@ -10,21 +10,29 @@ use ironrdp_cliprdr::pdu::{
     FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
 };
 use ironrdp_core::impl_as_any;
+use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
 use ironrdp_server::{CliprdrServerFactory, ServerEvent, ServerEventSender};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
+use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::log::log;
 use crate::share::{CONTENT_LIMIT, FILE_LIMIT, File, Format, Identity, Kind, Share, is_safe_path};
 
 /// More than any program asks for at once. Each answer may be large.
 const REQUEST_LIMIT: usize = 8;
-/// Refused requests that wait for their turn. No honest client comes close.
-const REFUSAL_LIMIT: usize = 1024;
+/// Requests of either side without an answer, refused ones included. No honest client comes close.
+/// Must stay below 64, where IronRDP forgets requests and the answers would no longer match.
+const UNANSWERED_LIMIT: usize = 32;
+/// Messages that wait for the connection. A client that causes more does not read the answers.
+const UNSENT_LIMIT: usize = 256;
 /// Lists of files that a transfer may still use after somebody copied something else.
 const LIST_LIMIT: usize = 4;
 /// The numbers are private to this server. The client goes by the names.
 const FIRST_NAMED_FORMAT: u32 = 0xC000;
 
+/// Completes once a message was sent. Fails if the client left before.
+pub type Sent = oneshot::Receiver<()>;
 type Desktop = Box<dyn Fn(Share) -> bool + Send + Sync>;
 
 /// Connects the clipboard of the client to the one of the desktop. Clones share the connection.
@@ -40,6 +48,12 @@ struct Shared {
 #[derive(Default)]
 struct State {
     events: Option<UnboundedSender<ServerEvent>>,
+    /// Messages that may not be sent yet, the oldest first.
+    unsent: VecDeque<Sent>,
+    /// Set once the client broke a limit. It gets nothing more and is about to be disconnected.
+    refused: bool,
+    /// Kept for whoever passes on content of the desktop.
+    content: Option<Sent>,
     /// What the client copied, with its own numbers. `None` until its channel is ready.
     client: Option<Vec<(Format, ClipboardFormatId)>>,
     /// What the desktop learned last about the clipboard of the client.
@@ -103,9 +117,11 @@ impl Clipboard {
         (self.0.desktop)(message)
     }
 
-    /// Handles a message of the desktop.
-    pub fn receive(&self, message: Share) {
+    /// Handles a message of the desktop. If it carries content for the client, the caller should
+    /// wait until it was sent, before passing on more.
+    pub fn receive(&self, message: Share) -> Option<Sent> {
         let mut state = self.state();
+        state.content = None;
         match message {
             Share::Offer(formats) => {
                 state.desktop = formats;
@@ -116,6 +132,16 @@ impl Clipboard {
                 state.desktop.clear();
                 state.desktop_files = Arc::new(Files { list, files });
                 state.offer_to_client();
+            }
+            Share::Request { id, .. } if state.of_desktop.len() >= UNANSWERED_LIMIT => {
+                drop(state);
+                self.tell_desktop(Share::Content { id, bytes: None });
+                return None;
+            }
+            Share::Read { id, .. } if state.desktop_reads.len() >= UNANSWERED_LIMIT => {
+                drop(state);
+                self.tell_desktop(Share::Content { id, bytes: None });
+                return None;
             }
             Share::Request { id, format } => {
                 let copied = state.client.iter().flatten();
@@ -129,6 +155,7 @@ impl Clipboard {
                 } else {
                     drop(state);
                     self.tell_desktop(Share::Content { id, bytes: None });
+                    return None;
                 }
             }
             Share::Content { id, bytes } => state.answer_client(id, bytes),
@@ -162,9 +189,11 @@ impl Clipboard {
                 } else {
                     drop(state);
                     self.tell_desktop(Share::Content { id, bytes: None });
+                    return None;
                 }
             }
         }
+        state.content.take()
     }
 
     /// A new desktop must learn what the client copied before.
@@ -207,6 +236,8 @@ impl Clipboard {
         state.locks.clear();
         state.of_client.clear();
         state.client_reads.clear();
+        state.unsent.clear();
+        state.refused = false;
         let mut unanswered: Vec<_> = std::mem::take(&mut state.desktop_reads)
             .into_values()
             .map(|(id, _)| id)
@@ -240,10 +271,46 @@ impl Clipboard {
 }
 
 impl State {
-    fn send(&self, message: ClipboardMessage) {
-        if let Some(events) = &self.events {
-            // Fails only when the server is ending.
-            let _ = events.send(ServerEvent::Clipboard(message));
+    fn send(&mut self, message: ClipboardMessage) {
+        // The connection sends them in order.
+        while let Some(first) = self.unsent.front_mut()
+            && !matches!(first.try_recv(), Err(TryRecvError::Empty))
+        {
+            self.unsent.pop_front();
+        }
+        if self.unsent.len() >= UNSENT_LIMIT {
+            self.refuse_client();
+        }
+        if let Some(sent) = self.pass(message) {
+            self.unsent.push_back(sent);
+        }
+    }
+
+    /// Not counted, because [`Clipboard::receive`] lets its caller wait.
+    fn send_content(&mut self, message: ClipboardMessage) {
+        self.content = self.pass(message);
+    }
+
+    fn pass(&self, message: ClipboardMessage) -> Option<Sent> {
+        let events = self.events.as_ref().filter(|_| !self.refused)?;
+        let (completion, sent) = oneshot::channel();
+        // Fails only when the server is ending.
+        events
+            .send(ServerEvent::ClipboardWithCompletion(message, completion))
+            .ok()?;
+        Some(sent)
+    }
+
+    /// The protocol knows no way to refuse a request without an answer that counts.
+    fn refuse_client(&mut self) {
+        if !std::mem::replace(&mut self.refused, true) {
+            log("the client was disconnected because of too many requests to the clipboard");
+            if let Some(events) = &self.events {
+                let reason = ErrorInfo::ProtocolIndependentCode(
+                    ProtocolIndependentCode::RpcInitiatedDisconnect,
+                );
+                let _ = events.send(ServerEvent::Disconnect(reason));
+            }
         }
     }
 
@@ -252,7 +319,7 @@ impl State {
         copied.map(|(format, _)| *format).collect()
     }
 
-    fn offer_to_client(&self) {
+    fn offer_to_client(&mut self) {
         if self.client.is_none() {
             return;
         }
@@ -276,10 +343,13 @@ impl State {
         }
         while let Some(waiting) = self.of_client.pop_front() {
             if waiting == Some(id) {
-                self.send(ClipboardMessage::SendFormatData(match bytes {
-                    Some(bytes) => OwnedFormatDataResponse::new_data(bytes),
-                    None => OwnedFormatDataResponse::new_error(),
-                }));
+                match bytes {
+                    Some(bytes) => {
+                        let content = OwnedFormatDataResponse::new_data(bytes);
+                        self.send_content(ClipboardMessage::SendFormatData(content));
+                    }
+                    None => self.refuse(),
+                }
                 break;
             }
             self.refuse();
@@ -289,14 +359,20 @@ impl State {
         }
     }
 
-    fn answer_read(&self, stream: u32, bytes: Option<Vec<u8>>) {
-        self.send(ClipboardMessage::SendFileContentsResponse(match bytes {
-            Some(bytes) => FileContentsResponse::new_data_response(stream, bytes),
-            None => FileContentsResponse::new_error(stream),
-        }));
+    fn answer_read(&mut self, stream: u32, bytes: Option<Vec<u8>>) {
+        match bytes {
+            Some(bytes) => {
+                let content = FileContentsResponse::new_data_response(stream, bytes);
+                self.send_content(ClipboardMessage::SendFileContentsResponse(content));
+            }
+            None => {
+                let failure = FileContentsResponse::new_error(stream);
+                self.send(ClipboardMessage::SendFileContentsResponse(failure));
+            }
+        }
     }
 
-    fn refuse(&self) {
+    fn refuse(&mut self) {
         let failure = OwnedFormatDataResponse::new_error();
         self.send(ClipboardMessage::SendFormatData(failure));
     }
@@ -462,6 +538,9 @@ impl CliprdrBackend for Backend {
         let formats = state.client_formats();
         // The desktop must show the names before anybody pastes, so the list is fetched now.
         if let Some(files) = files.filter(|_| state.takes_files) {
+            if state.of_desktop.len() >= UNANSWERED_LIMIT {
+                return state.refuse_client();
+            }
             let copy = state.copies;
             state.of_desktop.push_back(Waiting::Files(copy));
             state.send(ClipboardMessage::SendInitiatePaste(files.id()));
@@ -494,10 +573,13 @@ impl CliprdrBackend for Backend {
             .into_iter()
             .find(|format| number(*format) == request.format);
         let mut state = self.0.state();
+        if state.of_client.len() >= UNANSWERED_LIMIT {
+            return state.refuse_client();
+        }
         let format = format.filter(|format| state.desktop.contains(format));
         let waiting = state.of_client.iter().flatten().count();
         let Some(format) = format.filter(|_| waiting < REQUEST_LIMIT) else {
-            if state.of_client.is_empty() || state.of_client.len() >= REFUSAL_LIMIT {
+            if state.of_client.is_empty() {
                 state.refuse();
             } else {
                 state.of_client.push_back(None);
@@ -538,7 +620,9 @@ impl CliprdrBackend for Backend {
             return state.answer_read(stream, None);
         };
         if request.flags.contains(FileContentsFlags::SIZE) {
-            return state.answer_read(stream, Some(size.to_le_bytes().to_vec()));
+            let size = size.to_le_bytes().to_vec();
+            let answer = FileContentsResponse::new_data_response(stream, size);
+            return state.send(ClipboardMessage::SendFileContentsResponse(answer));
         }
         let is_acceptable = (1..=CONTENT_LIMIT).contains(&(request.requested_size as usize))
             && state.client_reads.len() < REQUEST_LIMIT;
@@ -611,14 +695,123 @@ mod tests {
             bytes: Some(vec![65, 0, 0, 0]),
         });
         let mut failures = Vec::new();
-        while let Ok(ServerEvent::Clipboard(ClipboardMessage::SendFormatData(answer))) =
-            events.try_recv()
-        {
+        while let Ok(ServerEvent::ClipboardWithCompletion(message, _)) = events.try_recv() {
+            let ClipboardMessage::SendFormatData(answer) = message else {
+                panic!("another message");
+            };
             failures.push(answer.is_error());
         }
         assert_eq!(failures, [false, true]);
         // With nothing before it, the answer comes at once.
         backend.on_format_data_request(request(Format::Html));
         assert!(events.try_recv().is_ok());
+    }
+
+    /// A clipboard with a client that is ready, and what the client would get.
+    fn connected() -> (
+        Clipboard,
+        Box<dyn CliprdrBackend>,
+        tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+    ) {
+        let mut clipboard = Clipboard::new(|_| true);
+        let backend = clipboard.build_cliprdr_backend();
+        let (sender, events) = unbounded_channel();
+        clipboard.set_sender(sender);
+        clipboard.receive(Share::Offer(vec![Format::Text]));
+        (clipboard, backend, events)
+    }
+
+    fn request() -> FormatDataRequest {
+        FormatDataRequest {
+            format: number(Format::Text),
+        }
+    }
+
+    #[test]
+    fn content_is_announced_as_sent_only_after_the_connection_took_it() {
+        let (clipboard, mut backend, mut events) = connected();
+        backend.on_format_data_request(request());
+        let bytes = Some(vec![65, 0, 0, 0]);
+        let mut sent = clipboard.receive(Share::Content { id: 1, bytes }).unwrap();
+        assert_eq!(sent.try_recv(), Err(TryRecvError::Empty));
+        let Ok(ServerEvent::ClipboardWithCompletion(_, completion)) = events.try_recv() else {
+            panic!("no answer");
+        };
+        completion.send(()).unwrap();
+        assert_eq!(sent.try_recv(), Ok(()));
+        // The connection ends before it takes the next one.
+        backend.on_format_data_request(request());
+        let bytes = Some(vec![65, 0, 0, 0]);
+        let sent = clipboard.receive(Share::Content { id: 2, bytes }).unwrap();
+        drop(events);
+        assert!(sent.blocking_recv().is_err());
+    }
+
+    fn was_disconnected(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<ServerEvent>,
+    ) -> (usize, bool) {
+        let (mut messages, mut last) = (0, false);
+        while let Ok(event) = events.try_recv() {
+            assert!(!last, "a message after the end");
+            messages += 1;
+            last = matches!(event, ServerEvent::Disconnect(_));
+        }
+        (messages, last)
+    }
+
+    #[test]
+    fn client_with_too_many_open_requests_is_disconnected() {
+        let (_clipboard, mut backend, mut events) = connected();
+        for _ in 0..UNANSWERED_LIMIT {
+            backend.on_format_data_request(request());
+        }
+        assert!(events.try_recv().is_err());
+        for _ in 0..10 {
+            backend.on_format_data_request(request());
+        }
+        assert_eq!(was_disconnected(&mut events), (1, true));
+    }
+
+    #[test]
+    fn client_that_takes_no_answers_is_disconnected() {
+        let (clipboard, mut backend, mut events) = connected();
+        for _ in 0..2 * UNSENT_LIMIT {
+            backend.on_file_contents_request(FileContentsRequest {
+                stream_id: 1,
+                index: 0,
+                flags: FileContentsFlags::SIZE,
+                position: 0,
+                requested_size: 8,
+                data_id: None,
+            });
+        }
+        assert_eq!(was_disconnected(&mut events), (UNSENT_LIMIT + 1, true));
+        // The next client starts anew.
+        drop(backend);
+        let mut backend = clipboard.build_cliprdr_backend();
+        backend.on_ready();
+        assert!(events.try_recv().is_ok());
+    }
+
+    #[test]
+    fn desktop_with_too_many_open_requests_is_refused() {
+        let refused = Arc::new(Mutex::new(0));
+        let clipboard = Clipboard::new({
+            let refused = Arc::clone(&refused);
+            move |message| {
+                if matches!(message, Share::Content { bytes: None, .. }) {
+                    *refused.lock().unwrap() += 1;
+                }
+                true
+            }
+        });
+        clipboard.state().client = Some(vec![(Format::Text, number(Format::Text))]);
+        for id in 0..UNANSWERED_LIMIT as u32 + 3 {
+            clipboard.receive(Share::Request {
+                id,
+                format: Format::Text,
+            });
+        }
+        assert_eq!(*refused.lock().unwrap(), 3);
     }
 }

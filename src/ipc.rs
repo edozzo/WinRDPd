@@ -101,6 +101,12 @@ pub fn shortened(line: &str) -> String {
 }
 
 pub fn send<M: Message>(output: &mut impl Write, message: &M) -> io::Result<()> {
+    output.write_all(&encoded(message)?)?;
+    output.flush()
+}
+
+/// The complete message with its length. Fails if it is too long.
+pub fn encoded<M: Message>(message: &M) -> io::Result<Vec<u8>> {
     let mut bytes = vec![0; 4];
     message.encode(&mut bytes);
     let length = bytes.len() - 4;
@@ -108,8 +114,7 @@ pub fn send<M: Message>(output: &mut impl Write, message: &M) -> io::Result<()> 
         return Err(io::ErrorKind::InvalidInput.into());
     }
     bytes[..4].copy_from_slice(&(length as u32).to_le_bytes());
-    output.write_all(&bytes)?;
-    output.flush()
+    Ok(bytes)
 }
 
 pub fn receive<M: Message>(input: &mut impl Read) -> io::Result<M> {
