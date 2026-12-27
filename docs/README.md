@@ -1,6 +1,6 @@
 # Windows feasibility assessment
 
-Status — research, updated 2026-12-26. The [roadmap](roadmap.md) records the results of the experiments and the next steps. The [threat model](threat-model.md) lists required controls. Upstream links track evolving code. `Cargo.lock` pins the versions the experiments use.
+Status — research from before the implementation, updated 2026-12-26. It explains the choices and does not describe the present program: control, clipboard, files, sound and the service exist by now. The [ADRs](adr/0003-console-service.md) describe those. The [roadmap](roadmap.md) records the results of the experiments and the next steps. The [threat model](threat-model.md) lists required controls. Upstream links track evolving code. `Cargo.lock` pins the versions the experiments use.
 
 ## Fundamental requirement
 

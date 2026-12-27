@@ -38,9 +38,9 @@ Separate processes, because the network must not talk to SYSTEM code directly:
 | Console helper | SYSTEM, console session | Captures the input desktop and sends input. Has no network access |
 | User process | The user at the console | Clipboard and sound, so that data of the client never reaches a process that runs as SYSTEM |
 
-These processes talk through anonymous pipes. These have no name that another program could open, so the pipes need no authentication. The service passes them on when it starts a process. Messages have a fixed format and a maximum size, and the network process counts as untrusted: it can only ask for a login, send input, switch the capture on and off, ask for Ctrl+Alt+Del and write log lines. It gets access to the console only after a login that the service itself verified, and loses it when the client leaves.
+The network process gets anonymous pipes when it starts, because it runs in the session of the service. Windows does not support inherited handles in another session, so the console helper and the user process open named pipes. Their names are random, only SYSTEM and the account of the process may open them, each exists once, and the service checks the number of the process that opened it. Another program of the same user could at most make the start fail. Messages have a fixed format and a maximum size, and the network process counts as untrusted: it can only ask for a login, send input, switch the capture on and off, ask for Ctrl+Alt+Del and write log lines. It gets access to the console only after a login that the service itself verified, and loses it when the client leaves.
 
-The network process may start no other process. Its access rules admit only SYSTEM and administrators, so other programs that run as LOCAL SERVICE should not be able to open it. That is not tested. If it ends, the service starts it again. If the console helper ends or the console session changes, the service starts a new helper and the client stays connected.
+The network process may start no other process, create no new code and load no libraries from other computers or from files of low integrity. Its access rules admit only SYSTEM and administrators, so other programs that run as LOCAL SERVICE should not be able to open it. That is not tested. If it ends, the service starts it again. If the console helper ends or the console session changes, the service starts a new helper and the client stays connected.
 
 The program and its data live below Program Files, where only administrators can write. The TLS key and the log are in a directory that only administrators and SYSTEM can read.
 
@@ -60,7 +60,9 @@ The duty to lock ends only when Windows reports the desktop as locked, or when a
 - If Windows does not tell whether the desktop is locked, that proves neither. The service tries to lock it, and does not press Ctrl+Alt+Del for a login.
 - A service that stops completes the duty first. It reports `SERVICE_STOP_PENDING` and needs less than 80 seconds, usually less than one.
 
-If another user takes the console later, the client is disconnected. After five failed logins an address is refused for ten minutes.
+If another user takes the console later, the client is disconnected. After five failed logins an address is refused for ten minutes, see [ADR 0004](0004-central-attempt-limit.md).
+
+The service reports that it runs only once clients can connect. If that takes longer than 20 seconds, it ends with an error. Windows starts it again after a crash, but not after such an end.
 
 With NLA, a credential provider hands the credentials to the login screen. That is the [documented interface](https://learn.microsoft.com/en-us/windows/win32/secauthn/credential-providers-in-windows). It is a DLL that Windows loads into the login screen, so it must stay very small. The service creates a named pipe for it only while a login waits. Only SYSTEM can open the pipe, and only a login screen in the console session gets the credentials. They serve once and expire after 30 seconds. UAC prompts are not affected. Typing the password through `SendInput`, as the experiment did, depends on what is on the screen and is not acceptable for real use.
 
@@ -83,7 +85,7 @@ With NLA, a credential provider hands the credentials to the login screen. That 
 - A user cannot type the password of another user into the login screen and continue as that user: the client is then disconnected and must log in again.
 - Windows ignores Win+L from `SendInput`. Lock through Ctrl+Alt+Del.
 - Memory that held a password is not wiped in every place.
-- The desktop stays open if the service crashes or is killed before it locked it, or if every attempt fails. The log tells about the second case only.
+- The desktop stays open if the service crashes or is killed before it locked it, or if every attempt fails. The log tells about the second case only. Windows starts a crashed service again, but the new one does not know the duty.
 - If Windows did not tell whether the desktop was open before the login, it is locked afterwards, even if somebody was using it.
 - When another user takes the console, the session of the first one goes to the background without a lock. Returning to it normally needs the password. That is not tested.
 - Ctrl+Alt+Del needs the Windows policy `SoftwareSASGeneration`. Where it does not include services, the installer warns and changes nothing.

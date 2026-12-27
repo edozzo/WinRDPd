@@ -29,7 +29,6 @@ The Rust standard library sets the limit: **Windows 10 or Server 2016, x64**. No
 ## Known limitations
 
 - Windows 7 and Server 2008 R2 report the lock state [the wrong way round](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/ns-wtsapi32-wtsinfoex_level1_w). WinRDPd would take a locked desktop for an open one. The minimum above excludes them, and nothing may lower it without handling this.
-- Handles are inherited by processes in another session, which the documentation of [CreateProcessAsUserW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw) excludes. It works on build 20348. Another build may refuse it. See finding WRDP-010 in the [remediation plan](remediation.md).
 - `SendSAS` needs the policy `SoftwareSASGeneration`.
 - The service listens on IPv4 only.
 - Server Core has no Explorer, and may lack parts that the clipboard, sound and login form use. Not tried.

@@ -1,6 +1,6 @@
 # Architecture review
 
-- Status: analysis for the maintainer, 2026-12-27. **Nothing here is implemented or approved.**
+- Status: analysis for the maintainer, 2026-12-27, as written before the changes. **Implemented since then:** 1, 2, 3, 4, 6 and the mitigations of 7 in the table below, the slice per row, the deadline for clients that do not read, the report of `RUNNING` and the rollback. The [remediation plan](docs/remediation.md) has the present state. Nothing else here is implemented or approved.
 - Code: branch `m4-capture-lock` after lot 1
 - Question: what could WinRDPd hand to Windows, simplify, centralize or drop?
 - Method: reading the code, `cargo tree`, read-only queries of the installed service, and the linked documentation of Microsoft and Rust. No measurement of speed and no change of the system.

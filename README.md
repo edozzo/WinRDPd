@@ -41,9 +41,13 @@ The installer needs `winrdpd.exe` and `winrdpd_login.dll` in the same directory.
 
 Through the service, the clipboard works in both directions for text, images, HTML, rich text and files. The client hears what the session plays, if the computer has an output device and the Windows Audio service runs. The console changes to the largest resolution that fits the client window, until the client leaves. Several monitors appear as one picture and keep their resolution. That could only be tested in parts, because the test machine has one monitor.
 
-`install without-nla` is for clients that cannot use NLA. They then get a login form of WinRDPd over TLS. **Everybody who can reach the port sees that form**, and can hold the only connection for two minutes, or longer with a client that stops reading ([WRDP-006](docs/remediation.md#evidence-gathered-on-2026-12-27)).
+`install without-nla` is for clients that cannot use NLA. They then get a login form of WinRDPd over TLS. **Everybody who can reach the port sees that form**, and can hold the only connection for two and a half minutes.
 
-The log is `private\log.txt` in the installation directory, readable only by administrators.
+Five failed logins within ten minutes block an address for ten minutes, and longer when it goes on. `winrdpd unblock` lifts all blocks (as administrator). An account that Windows denies the logon through Remote Desktop Services is refused. A client that takes no data for 30 seconds is disconnected.
+
+The certificate is self-signed, so a client warns at the first connection. **Compare its thumbprint** before you accept it. This prints it on the server, as administrator: `certutil -hashfile "C:\Program Files\WinRDPd\private\certificate.der" SHA1` Tested so far with an IronRDP client. mstsc and FreeRDP were not tried with the service.
+
+Logins, blocks and failed locks appear in the Windows Application log. The detailed log is `private\log.txt` in the installation directory, readable only by administrators.
 
 Stopping the service can take up to 80 seconds, because it first locks a desktop that a login opened. Usually it takes less than one.
 

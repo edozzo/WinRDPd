@@ -2,7 +2,7 @@
 
 Status: 2026-12-27. Two independent reviews, by Codex and Grok, examined commit `21c2198` and reported 40 findings. Claude, who wrote part of the code, judged them. This page keeps the results. The reports themselves are working files and not part of the repository.
 
-**Only lot 1 is implemented.** Each other lot needs the approval of the maintainer.
+**All lots are implemented on the branch `m4-capture-lock`**, except the points that the table calls open. The maintainer asked for this on 2026-12-27. "Live test open" means that automatic tests pass, but nothing was tried on an installed service.
 
 Results: **C** confirmed, **P** confirmed in part, **D** duplicate, **B** by design, **I** insufficient evidence, **F** false positive, **R** needs a test at run time. Priorities are those after the assessment, P1 the highest.
 
@@ -27,44 +27,44 @@ This differs from the order in the brief only in one point: lots 2 and 3 are ind
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | WRDP-001 | Codex | P1 | C | **Corrected**, live test open | A failed lock was logged and forgotten | — | Failure, retry, limit, quick return, other user: done | 1 |
 | WRDP-002 | Codex | P2 | C | **Corrected**, live test open | An unknown lock state counted as an open desktop | — | Table of all values, unknown state in the lock: done | 1 |
-| WRDP-003 | Codex | P2 | C | Open | Credentials live up to 60 s instead of the promised 30 | — | Handed over at second 29, used at 31 | 4 |
-| WRDP-004 | Codex | P2 | P | Open | A callback can start after `UnAdvise`. The part about COM threads is unproven. | GROK-009 | Revocation during a callback, failed start of the thread | 4 |
-| WRDP-005 | Codex | P2 | P | Open | A replaced reader can still deliver one message. No leak between users shown. | — | Reader stopped after decoding, then replaced | 3 |
-| WRDP-006 | Codex | **P1** without NLA, P2 with | C | Open | A client that does not read keeps the only connection. Raised from P2 after the new test below. | — | Stop, lock and form limit with a client that does not read, with and without NLA | 3 |
-| WRDP-007 | Codex | P2 | C | Open | Blocking writes on the only thread of the runtime | — | A timer runs while a reader stands still | 3 |
-| WRDP-008 | Codex | P2 | C | Open | Answers of the clipboard queue without limit, 100 MiB reached | A-1 | Bytes stay below a limit until sent | 3 |
-| WRDP-009 | Codex | P2 | C | Open, warning added | Tests delete fixed names and end programs of a user | — | Only what the test created is deleted | 2 |
-| WRDP-010 | Codex | P2 | C | Open, design needed | Handles are inherited across sessions, which the documentation excludes | Decision | Live: login, switch, restart, lock | 6 |
-| WRDP-011 | Codex | P3 | C | Open | The pause after a failure can keep the helper of another session | — | Failure in A, start in B, return to A | 6 |
-| WRDP-012 | Codex | P2 | C | Open | Closing the window can skip the release of keys | — | Release before the end, within a limit | 6 |
-| WRDP-013 | Codex | P3 | C | Open | The block lasts less than the promised ten minutes | — | Failures at a distance | 4 |
-| WRDP-014 | Codex | P2 | C | Open | The service reports `RUNNING` before it listens | — | Port in use, damaged identity | 6 |
-| WRDP-015 | Codex | P2 | C | Open | A failed update can mix versions | — | Failure in each step | 6 |
-| WRDP-016 | Codex | P3 | B | Documented, new gap open | The directory is reserved. New: a link **in place of** the directory is followed, see below. | — | Link inside, link as directory, wrong path | 6 |
-| WRDP-017 | Codex | P3 | I | Open | No proof that padding bytes are uninitialized. A slice per row ends the question. | — | Existing tests of padding | 8 |
-| WRDP-018 | Codex | P2 | C | Open | The suggested firewall rule has no address limit. No word on checking the certificate. | — | Review of the text | 2 |
-| WRDP-019 | Codex | P2 | C | Open | CI builds neither release nor fuzz targets | Approval of CI changes | CI run | 2 |
-| WRDP-020 | Codex | P3 | C | Open | Service tests without time limits | — | A silent server ends the test | 2 |
-| WRDP-021 | Codex | P3 | C | Open | A short read at the end of a file reports `S_OK` | — | Complete, short and broken reads | 8 |
-| WRDP-022 | Codex | P3 | C | Open in part | Requirements and tested clients are missing in the guide | — | Review of the text | 8 |
+| WRDP-003 | Codex | P2 | C | **Corrected** | Credentials live up to 60 s instead of the promised 30 | — | Handed over at second 29, used at 31 | 4 |
+| WRDP-004 | Codex | P2 | P | **Corrected** | A callback can start after `UnAdvise`. The part about COM threads is unproven. | GROK-009 | Revocation during a callback, failed start of the thread | 4 |
+| WRDP-005 | Codex | P2 | P | **Corrected** | A replaced reader can still deliver one message. No leak between users shown. | — | Reader stopped after decoding, then replaced | 3 |
+| WRDP-006 | Codex | **P1** without NLA, P2 with | C | **Corrected** | A client that does not read keeps the only connection. Raised from P2 after the new test below. | — | Stop, lock and form limit with a client that does not read, with and without NLA | 3 |
+| WRDP-007 | Codex | P2 | C | **Corrected** | Blocking writes on the only thread of the runtime | — | A timer runs while a reader stands still | 3 |
+| WRDP-008 | Codex | P2 | C | **Corrected** | Answers of the clipboard queue without limit, 100 MiB reached | A-1 | Bytes stay below a limit until sent | 3 |
+| WRDP-009 | Codex | P2 | C | **Corrected**, live test open | Tests delete fixed names and end programs of a user | — | Only what the test created is deleted | 2 |
+| WRDP-010 | Codex | P2 | C | **Corrected**, live test open | Handles are inherited across sessions, which the documentation excludes | Decision | Live: login, switch, restart, lock | 6 |
+| WRDP-011 | Codex | P3 | C | **Corrected**, live test open | The pause after a failure can keep the helper of another session | — | Failure in A, start in B, return to A | 6 |
+| WRDP-012 | Codex | P2 | C | **Corrected**, live test open | Closing the window can skip the release of keys | — | Release before the end, within a limit | 6 |
+| WRDP-013 | Codex | P3 | C | **Corrected** | The block lasts less than the promised ten minutes | — | Failures at a distance | 4 |
+| WRDP-014 | Codex | P2 | C | **Corrected**, live test open | The service reports `RUNNING` before it listens | — | Port in use, damaged identity | 6 |
+| WRDP-015 | Codex | P2 | C | **Corrected** | A failed update can mix versions | — | Failure in each step | 6 |
+| WRDP-016 | Codex | P3 | B | **Corrected** | The directory is reserved. New: a link **in place of** the directory is followed, see below. | — | Link inside, link as directory, wrong path | 6 |
+| WRDP-017 | Codex | P3 | I | **Corrected** | No proof that padding bytes are uninitialized. A slice per row ends the question. | — | Existing tests of padding | 8 |
+| WRDP-018 | Codex | P2 | C | **Corrected** | The suggested firewall rule has no address limit. No word on checking the certificate. | — | Review of the text | 2 |
+| WRDP-019 | Codex | P2 | C | **Corrected**, CI run open | CI builds neither release nor fuzz targets | Approval of CI changes | CI run | 2 |
+| WRDP-020 | Codex | P3 | C | **Corrected**, live test open | Service tests without time limits | — | A silent server ends the test | 2 |
+| WRDP-021 | Codex | P3 | C | No change: a stream of Windows does the same, shown by a test | A short read at the end of a file reports `S_OK` | — | Complete, short and broken reads | 8 |
+| WRDP-022 | Codex | P3 | C | **Corrected** | Requirements and tested clients are missing in the guide | — | Review of the text | 8 |
 | GROK-001 | Grok | P1 | D of WRDP-001 | **Corrected** with it | Same code and cause | WRDP-001 | Those of WRDP-001 | 1 |
-| GROK-002 | Grok | P1 lock, P2 keys | C | **Lock corrected**, live test open. Keys open. | One attempt at the stop, no release of keys | GROK-003 for the keys | Stop during a login: done. Keys: by hand | 1, 6 |
-| GROK-003 | Grok | P2 | R | Open | Keys may stay down after a switch of users | Live test | Shift down during the switch | 6 |
-| GROK-004 | Grok | P2 | C | Open | Seven attempts instead of five without NLA | — | Every split of attempts into connections | 4 |
-| GROK-005 | Grok | P3 | P | ADR proposed | The limit is in the least trusted process | GROK-004, WRDP-013 | See the ADR | 5 |
+| GROK-002 | Grok | P1 lock, P2 keys | C | **Corrected**, live test open | One attempt at the stop, no release of keys | GROK-003 for the keys | Stop during a login: done. Keys: by hand | 1, 6 |
+| GROK-003 | Grok | P2 | R | **Corrected**, live test open | Keys may stay down after a switch of users | Live test | Shift down during the switch | 6 |
+| GROK-004 | Grok | P2 | C | **Corrected** | Seven attempts instead of five without NLA | — | Every split of attempts into connections | 4 |
+| GROK-005 | Grok | P3 | P | **Corrected**, live test open | The limit is in the least trusted process | GROK-004, WRDP-013 | See the ADR | 5 |
 | GROK-006 | Grok | P3 | P | Documented, test open | A session in the background is never locked | Live test | Return asks for the password | 8 |
 | GROK-007 | Grok | P2 | D of WRDP-002 | **Corrected** with it | Same line and cause | WRDP-002 | Those of WRDP-002 | 1 |
 | GROK-008 | Grok | — | F | **No change** | The protocol matches answers by order only. The proposed correction would shift all later answers. | — | — | — |
-| GROK-009 | Grok | P2 | C | Open | Credentials can arrive after `UnAdvise` | — | Revocation while reading | 4 |
-| GROK-010 | Grok | P3 | P | Open | Windows calls without a time limit in the supervisor. No endless wait seen. | Measurement first | Log of slow calls | 8 |
+| GROK-009 | Grok | P2 | C | **Corrected** | Credentials can arrive after `UnAdvise` | — | Revocation while reading | 4 |
+| GROK-010 | Grok | P3 | P | Open, not measured | Windows calls without a time limit in the supervisor. No endless wait seen. | Measurement first | Log of slow calls | 8 |
 | GROK-011 | Grok | P3 | I | No change without evidence | No graphics adapter known where it matters | — | — | — |
-| GROK-012 | Grok | P2 | C | **Lock part done**, rest open | Tests lack error paths | Each correction | Unauthorized account, expiry in the library | 1, 4 |
-| GROK-013 | Grok | P3 | C | Open | `docs/README.md` describes an early state | — | Review of the text | 8 |
-| GROK-014 | Grok | P3 | C | Open | `Stat` reports zero for an unknown size | — | Copy with Explorer | 8 |
-| GROK-015 | Grok | P3 | C | Open | The number of actions is not checked when reading, the bytes are | — | Message with 257 actions | 8 |
-| GROK-016 | Grok | P3 | C | Open | Handles stay in the network process after a failed handover | — | Number of handles after a failure | 6 |
+| GROK-012 | Grok | P2 | C | **Corrected** with each lot | Tests lack error paths | Each correction | Unauthorized account, expiry in the library | 1, 4 |
+| GROK-013 | Grok | P3 | C | **Corrected** | `docs/README.md` describes an early state | — | Review of the text | 8 |
+| GROK-014 | Grok | P3 | C | Open, no harm known | `Stat` reports zero for an unknown size | — | Copy with Explorer | 8 |
+| GROK-015 | Grok | P3 | C | **Corrected** | The number of actions is not checked when reading, the bytes are | — | Message with 257 actions | 8 |
+| GROK-016 | Grok | P3 | C | **Corrected**, live test open | Handles stay in the network process after a failed handover | — | Number of handles after a failure | 6 |
 | GROK-017 | Grok | P3 | B | No change | Readers wait because sessions are long | — | — | — |
-| GROK-018 | Grok | P3 | P | Open | No fixed Rust version, no check of the fuzz dependencies. `cargo audit` would repeat `cargo deny`. | Approval of CI changes | CI run | 2 |
+| GROK-018 | Grok | P3 | P | Fuzz targets checked in CI. The rest is open. | No fixed Rust version, no check of the fuzz dependencies. `cargo audit` would repeat `cargo deny`. | Approval of CI changes | CI run | 2 |
 
 A-1 is an observation of Claude, not one of the 40: beyond 64 unanswered paste requests, answers may shift by one. It comes from reading the code and is unproven. A limit below 64 would end it.
 
@@ -76,6 +76,17 @@ A-1 is an observation of Claude, not one of the 40: beyond 64 unanswered paste r
 - **Alternatives.** Endless retries were refused, because a user who comes back much later would be locked out again and again. Ending the duty when another user appears was refused, because Windows can report the old session for a moment. Disconnecting the session when locking fails would be a strong last resort, but changes sessions, which can hang the test machine. It is a question for the maintainer.
 - **Tests.** Nine tests with a fake console and clock, and two of the lock state. With five old or wrong behaviors put back one at a time, one to five of these tests failed each time.
 - **Remaining risk.** Not run against an installed service. A crash of the service still loses the duty. The calls that change the session, inside `Entry::new`, have no automatic test, because they need a real console.
+
+## What the other lots changed
+
+| Lot | Change | What to know |
+| --- | --- | --- |
+| 2 | Service tests use unique names, end only the program that they started and have time limits. CI builds the release and checks the fuzz targets. The suggested firewall rule admits the own subnet only. | The Rust version is still not fixed, and the dependencies of the fuzz crate are not checked with `cargo deny`. |
+| 3 | A client that takes no data for 30 seconds is disconnected, and any client 5 seconds after its session ended. Pipes are written by own threads with a limit. Unanswered clipboard requests are limited to 32, unsent ones to 256. | A very slow network can now end a session. |
+| 4, 5 | [ADR 0004](adr/0004-central-attempt-limit.md), and one expiry that travels with the credentials | See the deviations there |
+| 6 | Named pipes to processes in other sessions, release of keys at every end, `RUNNING` only once clients can connect, a failed update brings back both files | A start that fails for 20 seconds ends the service with an error |
+| 7 | Restart after a crash by Windows, events in the Application log, denied remote logon, process mitigations for the network process | **After a crash the service does not know its duty to lock.** It does not lock blindly. |
+| 8 | Small corrections | — |
 
 ## Evidence gathered on 2026-12-27
 
@@ -98,7 +109,7 @@ The directory below Program Files belongs to the program alone, by decision of t
 | --- | --- |
 | Fixed target | Yes. The path comes from Windows and a constant, never from an argument or the environment. |
 | Links inside are not followed | Yes, tested for a junction |
-| The directory itself is no link | **Missing.** Lot 6: open it without following links, and refuse a reparse point. |
+| The directory itself is no link | Yes. Installation and removal refuse a reparse point, tested with a junction. An administrator could still swap it between the check and the removal. |
 | Nothing else is removed | The service and its two registry keys, by fixed names. The policy, firewall rules and user profiles stay. |
 | Strange paths | An error of Windows ends the removal. No other path is tried. |
 
@@ -112,9 +123,7 @@ The directory below Program Files belongs to the program alone, by decision of t
 
 ## Decisions for the maintainer
 
-1. **WRDP-010 is about something else than the brief assumed.** The brief decides on "compatibility with Windows versions" under this number. The facts for that decision are in [compatibility](compatibility.md). The finding itself, handles inherited across sessions, is still open and needs its own decision: another channel, or a documented exception.
-2. **GROK-006 too.** The brief decides on account policies under this number. That analysis is in [accounts and policies](windows-accounts.md). The finding itself is about a session that goes to the background without a lock.
-3. Which lot is next? Proposal: lots 2 and 3.
-4. Should a session be disconnected if it cannot be locked after all attempts?
-5. Should an account with a denied remote logon be refused? See [accounts and policies](windows-accounts.md#proposal).
-6. The questions of [ADR 0004](adr/0004-central-attempt-limit.md#questions-for-the-maintainer).
+1. Should a session be disconnected if it cannot be locked after all attempts? Today it stays open, with an event in the log.
+2. Should the service remember the duty to lock across a crash? That needs a file or a registry value.
+3. Is it acceptable that a session in the background is not locked (GROK-006)?
+4. The remaining questions of [ADR 0004](adr/0004-central-attempt-limit.md#questions-for-the-maintainer).

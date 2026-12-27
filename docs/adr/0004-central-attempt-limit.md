@@ -1,6 +1,6 @@
 # ADR 0004: Central limit for login attempts
 
-- Status: **proposed**. The maintainer approved the direction on 2026-12-27, a central protection inspired by Fail2ban. The design awaits review. Nothing is implemented.
+- Status: **implemented**, with the [deviations](#deviations-in-the-implementation) below. The maintainer approved the direction on 2026-12-27, a central protection inspired by Fail2ban, and then asked for the implementation. The design still awaits review.
 - Date: 2026-12-27
 - Extends: [ADR 0003](0003-console-service.md)
 - Findings: GROK-005, and it depends on GROK-004 and WRDP-013 of the [remediation plan](../remediation.md)
@@ -103,6 +103,14 @@ The service writes to the Windows Application log with [`ReportEventW`](https://
 ### `winrdpd serve`
 
 It runs as an ordinary user, with a random password of 100 bits that protects no account. It must not write to the state of a SYSTEM service. It should use the same module in its own process, so that the rules are the same. Whether this satisfies "all components share one state" is a question for the maintainer.
+
+## Deviations in the implementation
+
+- **No limit for all `LogIn` messages.** It would let an attacker with many addresses lock everybody out, and a hostile network process does not need the service to guess passwords.
+- **Failures with NLA have no account.** A success therefore does not remove them, and five typing mistakes within ten minutes block the address even with successful logins in between.
+- **Events have no message file.** Event Viewer adds a note that the description is missing, but shows the text. Only accepted logins, new blocks, lifted blocks and a failed lock are written. The file `private\log.txt` has the rest.
+- **IPv4 only.** The service listens on IPv4, so only the module knows the rules for IPv6.
+- `winrdpd serve` uses the same module in its own process.
 
 ## Alternatives
 

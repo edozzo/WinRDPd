@@ -9,15 +9,15 @@ These tests change sessions, the desktop or files of a user. They are ignored by
 | Tests | Effect | Limit of the damage |
 | --- | --- | --- |
 | `tests/service.rs`, all | Log in through the installed service, change the console session, lock the desktop afterwards | Whoever is at the console loses it to the test account |
-| `images_…`, `rich_text_…` | End Paint or WordPad of the test user with `taskkill /f` | **Every** Paint or WordPad window of that user closes without saving |
-| `files_…` | Delete `C:\Users\Public\winrdpd-files` with everything in it | A directory with this name that existed before is lost |
-| `client_hears_…` | Overwrite and delete `C:\Users\Public\winrdpd-test.wav`, play a tone | A file with this name is lost |
+| `images_…`, `rich_text_…` | End the Paint or WordPad that the test started | None, unless somebody starts another one at the same moment. Then the test fails and ends neither. |
+| `files_…` | Create and delete a directory in `C:\Users\Public` whose name starts with the number of the test process | None |
+| `client_hears_…` | Create and delete a file named the same way, play a tone | None |
 | `client_must_leave_…` | Move the current session back to the console with `tscon` | Needs a run from another account |
 | `src/server/tests/desktop.rs` | Move the mouse and type on the current desktop | Input goes to whatever has the focus if the test window loses it |
 | `src/capture.rs`, `src/display.rs` | Capture the current desktop, move the mouse | Nothing is saved |
 | `windows_accounts` in `examples/synthetic_server/e2e.rs` | Failed logins with two test accounts | May lock these accounts |
 
-Review finding WRDP-009 covers the shared names and `taskkill`. Until it is fixed, the test account must be used for nothing else.
+The test account must be used for nothing else.
 
 ## Requirements
 
@@ -63,6 +63,6 @@ Stop the whole series, not only the test, if:
 3. The service does not stop: wait 80 seconds, then `sc.exe query WinRDPd`. Only then end `winrdpd.exe` in the task manager, and lock the desktop by hand.
 4. The new version does not work: run the installer of the previous version, which keeps the certificate.
 5. A login at the console fails: restore the snapshot.
-6. Afterwards, look for `winrdpd-files` and `winrdpd-test.wav` in `C:\Users\Public`, and log off the test account.
+6. Afterwards, look for names that end in `winrdpd-files` or `winrdpd-test.wav` in `C:\Users\Public`, and log off the test account.
 
 Record date, commit, Windows build, each step with its result, and what was not run.

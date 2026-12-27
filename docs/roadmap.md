@@ -193,7 +193,7 @@ To check on a computer with several monitors: the picture, clicks on each monito
 
 ## Next
 
-Two independent reviews found 40 points on 2026-12-27. The [remediation plan](remediation.md) lists them with their state and order. [ADR 0004](adr/0004-central-attempt-limit.md) proposes a central limit for login attempts, and the [architecture review](../ARCHITECTURE-REVIEW.md) what else could change. Neither is implemented.
+Two independent reviews found 40 points on 2026-12-27. The [remediation plan](remediation.md) lists them with their state. Almost all are corrected, including the central limit for login attempts of [ADR 0004](adr/0004-central-attempt-limit.md). What remains is a complete series of [manual tests](manual-tests.md) and the larger proposals of the [architecture review](../ARCHITECTURE-REVIEW.md), above all to keep the TLS key out of the network process.
 
 ## Research
 
