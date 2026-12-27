@@ -20,10 +20,10 @@ use crate::handover::{Handover, LIMIT, PIPE};
 const RULES: &str = "D:P(A;;GA;;;SY)";
 /// The login screen may first need Ctrl+Alt+Del before it loads the library.
 const PATIENCE: Duration = Duration::from_millis(700);
-const LIFETIME: Duration = Duration::from_secs(30);
 
 /// Credentials on their way to the login screen. Dropping it withdraws them.
 pub struct Offer {
+    handover: Handover,
     message: Vec<u8>,
     /// Missing while Windows still closes the previous one.
     pipe: Option<File>,
@@ -42,9 +42,10 @@ pub enum Progress {
 }
 
 impl Offer {
-    pub fn new(handover: &Handover) -> io::Result<Self> {
+    pub fn new(handover: Handover) -> io::Result<Self> {
         Ok(Self {
             message: handover.encode().ok_or(io::ErrorKind::InvalidInput)?,
+            handover,
             pipe: None,
             since: Instant::now(),
             taken: false,
@@ -53,7 +54,7 @@ impl Offer {
     }
 
     pub fn is_expired(&self) -> bool {
-        self.since.elapsed() > LIFETIME
+        !self.handover.is_current()
     }
 
     /// Hands the credentials over once a login screen in this session asks for them.

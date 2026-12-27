@@ -15,9 +15,9 @@ use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER,
@@ -46,8 +46,9 @@ use handover::{Handover, LIMIT, PIPE};
 pub const CLASS: GUID = GUID::from_u128(0x7a0c3f52_9b1e_4f0d_8c55_2f6d1be4a9c7);
 
 const POLL: Duration = Duration::from_millis(200);
-/// Unused credentials must not log anybody in much later.
-const LIFETIME: Duration = Duration::from_secs(30);
+/// How long the login screen may have to wait for its own answer to a message, before it goes on
+/// without. It could otherwise wait forever, if the answer needs the thread that waits.
+const CALL_LIMIT: Duration = Duration::from_millis(500);
 
 /// The entry point that COM looks for.
 ///
@@ -113,20 +114,21 @@ impl IClassFactory_Impl for Factory_Impl {
 #[derive(Default)]
 struct State {
     unlocking: bool,
-    /// Credentials that nobody used yet, and since when.
-    waiting: Option<(Handover, Instant)>,
+    /// Credentials that nobody used yet.
+    waiting: Option<Handover>,
     listener: Option<Listener>,
+    /// Set while a thread tells the listener something.
+    calling: bool,
 }
 
 impl State {
     fn has_credentials(&self) -> bool {
-        self.waiting
-            .as_ref()
-            .is_some_and(|(_, since)| since.elapsed() < LIFETIME)
+        self.waiting.as_ref().is_some_and(Handover::is_current)
     }
 }
 
 /// Whom to tell about new credentials.
+#[derive(Clone)]
 struct Listener {
     events: ICredentialProviderEvents,
     context: usize,
@@ -137,10 +139,49 @@ struct Listener {
 // own thread too. COM reference counts of the login screen are atomic.
 unsafe impl Send for Listener {}
 
-type Shared = Arc<Mutex<State>>;
+#[derive(Default)]
+struct Common {
+    state: Mutex<State>,
+    /// Signals the end of `calling`.
+    called: Condvar,
+}
 
-fn lock(state: &Shared) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
+type Shared = Arc<Common>;
+
+fn lock(common: &Common) -> MutexGuard<'_, State> {
+    common.state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Common {
+    /// Nothing is told to the listener after this, and nothing new is accepted from the service.
+    fn stop(&self) {
+        let mut state = lock(self);
+        if let Some(listener) = state.listener.take() {
+            listener.stop.store(true, Ordering::Relaxed);
+        }
+        let _ = self
+            .called
+            .wait_timeout_while(state, CALL_LIMIT, |state| state.calling);
+    }
+
+    /// Keeps the credentials and tells the listener, unless the thread was stopped.
+    fn accept(&self, handover: Handover, stop: &AtomicBool, tell: impl FnOnce(&Listener)) {
+        let mut state = lock(self);
+        // Checked under the lock, so that nothing begins after `stop` returned.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        state.waiting = Some(handover);
+        let Some(listener) = state.listener.clone() else {
+            return;
+        };
+        state.calling = true;
+        // The login screen may call back at once.
+        drop(state);
+        tell(&listener);
+        lock(self).calling = false;
+        self.called.notify_all();
+    }
 }
 
 #[implement(ICredentialProvider)]
@@ -169,28 +210,27 @@ impl ICredentialProvider_Impl for Provider_Impl {
     }
 
     fn Advise(&self, events: Ref<ICredentialProviderEvents>, context: usize) -> Result<()> {
+        let events = events.ok()?.clone();
+        self.0.stop();
         let stop = Arc::new(AtomicBool::new(false));
-        let previous = lock(&self.0).listener.replace(Listener {
-            events: events.ok()?.clone(),
+        lock(&self.0).listener = Some(Listener {
+            events,
             context,
             stop: Arc::clone(&stop),
         });
-        if let Some(previous) = previous {
-            previous.stop.store(true, Ordering::Relaxed);
-        }
-        let state = Arc::clone(&self.0);
+        let common = Arc::clone(&self.0);
         // Unlike thread::spawn, this reports a failure instead of panicking.
-        thread::Builder::new()
-            .spawn(move || wait_for_credentials(&state, &stop))
-            .map_err(|_| E_UNEXPECTED)?;
+        let thread = thread::Builder::new().spawn(move || wait_for_credentials(&common, &stop));
+        if thread.is_err() {
+            // The login screen takes the error as a refusal and will not end the call.
+            self.0.stop();
+            return Err(E_UNEXPECTED.into());
+        }
         Ok(())
     }
 
     fn UnAdvise(&self) -> Result<()> {
-        let listener = lock(&self.0).listener.take();
-        if let Some(listener) = listener {
-            listener.stop.store(true, Ordering::Relaxed);
-        }
+        self.0.stop();
         Ok(())
     }
 
@@ -244,21 +284,13 @@ impl ICredentialProvider_Impl for Provider_Impl {
 }
 
 /// Polls, so that a login screen that goes away never keeps the credentials for itself.
-fn wait_for_credentials(state: &Shared, stop: &AtomicBool) {
+fn wait_for_credentials(common: &Common, stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         if let Some(handover) = receive() {
-            let mut state = lock(state);
-            state.waiting = Some((handover, Instant::now()));
-            let listener = state
-                .listener
-                .as_ref()
-                .map(|listener| (listener.events.clone(), listener.context));
-            // The login screen may call back at once.
-            drop(state);
-            if let Some((events, context)) = listener {
+            common.accept(handover, stop, |listener| {
                 // SAFETY: the interface is alive, and the context belongs to it.
-                let _ = unsafe { events.CredentialsChanged(context) };
-            }
+                let _ = unsafe { listener.events.CredentialsChanged(listener.context) };
+            });
         }
         thread::sleep(POLL);
     }
@@ -331,7 +363,7 @@ impl ICredentialProviderCredential_Impl for Tile_Impl {
         // Taken in any case, so that they serve once at most.
         let handover = state.waiting.take().filter(|_| ready);
         drop(state);
-        let Some((handover, _)) = handover else {
+        let Some(handover) = handover else {
             // SAFETY: the login screen passes a valid pointer.
             unsafe { *response = CPGSR_NO_CREDENTIAL_NOT_FINISHED };
             return Ok(());
@@ -418,16 +450,86 @@ mod tests {
         (count, automatic.as_bool())
     }
 
+    fn handover() -> Handover {
+        Handover {
+            domain: "PC".to_owned(),
+            username: "user".to_owned(),
+            password: "password".to_owned(),
+            expires: handover::expiry(),
+        }
+    }
+
+    /// Does nothing when told something.
+    #[implement(ICredentialProviderEvents)]
+    struct Screen;
+
+    impl windows::Win32::UI::Shell::ICredentialProviderEvents_Impl for Screen_Impl {
+        fn CredentialsChanged(&self, _context: usize) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Like a login screen that called `Advise`, but without a thread that looks for the service.
+    fn listen(common: &Common) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        lock(common).listener = Some(Listener {
+            events: Screen.into(),
+            context: 1,
+            stop: Arc::clone(&stop),
+        });
+        stop
+    }
+
+    #[test]
+    fn credentials_that_come_after_the_end_are_dropped() {
+        let common = Common::default();
+        let stop = listen(&common);
+        common.stop();
+        common.accept(handover(), &stop, |_| panic!("told after the end"));
+        assert!(lock(&common).waiting.is_none());
+        // Another login screen is not affected by the old thread.
+        let new = listen(&common);
+        common.accept(handover(), &stop, |_| panic!("told by the old thread"));
+        assert!(lock(&common).waiting.is_none());
+        let mut told = false;
+        common.accept(handover(), &new, |_| told = true);
+        assert!(told && lock(&common).has_credentials());
+    }
+
+    #[test]
+    fn end_waits_for_a_message_that_is_under_way_but_not_forever() {
+        for (length, waits) in [(50, true), (1500, false)] {
+            let common = Shared::default();
+            let stop = listen(&common);
+            let (started, start) = std::sync::mpsc::channel();
+            let over = Arc::new(AtomicBool::new(false));
+            let caller = thread::spawn({
+                let (common, over) = (Arc::clone(&common), Arc::clone(&over));
+                move || {
+                    common.accept(handover(), &stop, |_| {
+                        started.send(()).unwrap();
+                        thread::sleep(Duration::from_millis(length));
+                        over.store(true, Ordering::Relaxed);
+                    });
+                }
+            });
+            start.recv().unwrap();
+            common.stop();
+            assert_eq!(over.load(Ordering::Relaxed), waits);
+            caller.join().unwrap();
+        }
+    }
+
     #[test]
     fn credentials_serve_once() {
         let (provider, state) = provider();
         assert_eq!(count(&provider), (0, false));
-        let handover = Handover {
-            domain: "PC".to_owned(),
-            username: "user".to_owned(),
-            password: "password".to_owned(),
-        };
-        lock(&state).waiting = Some((handover, Instant::now()));
+        lock(&state).waiting = Some(Handover {
+            expires: 0,
+            ..handover()
+        });
+        assert_eq!(count(&provider), (0, false), "expired");
+        lock(&state).waiting = Some(handover());
         assert_eq!(count(&provider), (1, true));
 
         // SAFETY: the provider is live.

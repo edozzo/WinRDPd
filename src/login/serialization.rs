@@ -97,6 +97,7 @@ mod tests {
             domain: "PC".to_owned(),
             username: "è".to_owned(),
             password: "pw".to_owned(),
+            expires: 0,
         };
         let packed = pack(&handover, true).unwrap();
         // SAFETY: the buffer holds the whole structure, which has no invalid bit patterns.
