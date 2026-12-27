@@ -22,6 +22,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+      # The program that people install.
+      - run: cargo build --locked --release
+      # Running them needs a nightly compiler, but they must not fall behind the code.
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml
 
   dependencies:
     runs-on: ubuntu-latest

@@ -4,8 +4,9 @@
 #[path = "support/client.rs"]
 mod client;
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,9 @@ const PAUSE: Duration = Duration::from_secs(1);
 /// Enough for Windows to show the desktop, but not to create a new user profile.
 const LOGIN: Duration = Duration::from_secs(8);
 
+/// A server that says nothing must end the test.
+const CONNECTION: Duration = Duration::from_secs(30);
+
 /// The account comes from the environment, because no test may know a real password.
 async fn log_in() -> Client {
     let account = |name| std::env::var(name).expect("set WINRDPD_USER and WINRDPD_PASSWORD");
@@ -40,17 +44,37 @@ async fn log_in() -> Client {
 async fn try_log_in(username: &str, password: &str) -> ironrdp_connector::ConnectorResult<Client> {
     let key = fs::read(Path::new(PRIVATE).join("key.der")).unwrap();
     let key = KeyPair::try_from(key).unwrap();
-    Client::log_in(
-        ([127, 0, 0, 1], 3390).into(),
-        key.public_key_raw(),
-        username,
-        password,
-        DesktopSize {
-            width: 800,
-            height: 600,
-        },
-    )
-    .await
+    let size = DesktopSize {
+        width: 800,
+        height: 600,
+    };
+    let address = ([127, 0, 0, 1], 3390).into();
+    let client = Client::log_in(address, key.public_key_raw(), username, password, size);
+    timeout(CONNECTION, client)
+        .await
+        .expect("the server does not answer")
+}
+
+/// Something in the public directory that nobody else uses. Every user can read and write there.
+fn public(name: &str) -> PathBuf {
+    let path = Path::new(r"C:\Users\Public").join(format!("{}-{name}", std::process::id()));
+    assert!(!path.exists(), "{} exists", path.display());
+    path
+}
+
+/// The numbers of the processes of the test user that run this program.
+fn processes(program: &str) -> BTreeSet<u32> {
+    let user = format!("username eq {}", std::env::var("WINRDPD_USER").unwrap());
+    let output = Command::new("tasklist")
+        .args(["/nh", "/fo", "csv", "/fi", &user])
+        .args(["/fi", &format!("imagename eq {program}")])
+        .output()
+        .unwrap();
+    // Without a match there is a line of text instead.
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split('"').nth(3)?.parse().ok())
+        .collect()
 }
 
 /// Reads for a while and returns the last image and how many updates arrived.
@@ -161,17 +185,15 @@ async fn login_form_leads_to_the_desktop() {
         width: 1024,
         height: 768,
     };
-    let mut client = Client::connect_without_nla(
-        ([127, 0, 0, 1], 3390).into(),
-        key.public_key_raw(),
-        &account("WINRDPD_USER"),
-        "",
-        size,
-    )
-    .await
-    .unwrap();
+    let user = account("WINRDPD_USER");
+    let address = ([127, 0, 0, 1], 3390).into();
+    let client = Client::connect_without_nla(address, key.public_key_raw(), &user, "", size);
+    let mut client = timeout(CONNECTION, client)
+        .await
+        .expect("the server does not answer")
+        .unwrap();
     let (form, _) = watch(&mut client, 2 * PAUSE).await;
-    let colors: std::collections::BTreeSet<_> = form.chunks(4).collect();
+    let colors: BTreeSet<_> = form.chunks(4).collect();
     // The smooth edges of the letters have many colors.
     println!("{} colors in the form", colors.len());
     assert!(colors.len() > 20);
@@ -223,6 +245,7 @@ async fn paste_and_copy(
 ) -> Vec<u8> {
     let mut client = log_in().await;
     watch(&mut client, LOGIN).await;
+    let before = processes(program);
     run_dialog(&mut client, program).await;
     // Enter.
     press(&mut client, &[(0x1C, NO_FLAGS)]).await;
@@ -239,10 +262,11 @@ async fn paste_and_copy(
     client.clipboard.lock().unwrap().offered.clear();
     press(&mut client, &[CONTROL, (0x2E, NO_FLAGS)]).await;
     let copied = timeout(Duration::from_secs(10), client.paste(format)).await;
-    // Closing the window would ask whether to save.
-    let user = format!("username eq {}", std::env::var("WINRDPD_USER").unwrap());
+    // Closing the window would ask whether to save. Those that ran before are not ours.
+    let started: Vec<_> = processes(program).difference(&before).copied().collect();
+    assert_eq!(started.len(), 1, "which one did the test start?");
     let ended = Command::new("taskkill")
-        .args(["/f", "/im", program, "/fi", &user])
+        .args(["/f", "/pid", &started[0].to_string()])
         .status();
     assert!(ended.unwrap().success());
     copied.expect("nothing was copied").expect("no content")
@@ -289,9 +313,8 @@ async fn rich_text_is_copied_in_both_directions() {
 #[ignore = "needs the installed service and opens an Explorer window"]
 async fn files_are_copied_in_both_directions() {
     const PASTE: Duration = Duration::from_secs(8);
-    // Every user can read and write there.
-    let root = Path::new(r"C:\Users\Public\winrdpd-files");
-    fs::create_dir_all(root).unwrap();
+    let root = &public("winrdpd-files");
+    fs::create_dir(root).unwrap();
     // Larger than one part.
     let content: Vec<u8> = (0..3_000_000_u32).map(|at| (at % 251) as u8).collect();
 
@@ -375,8 +398,7 @@ async fn client_hears_what_the_session_plays() {
     wave.extend(b"data");
     wave.extend(length.to_le_bytes());
     wave.extend(samples);
-    // Every user can read this directory.
-    let path = Path::new(r"C:\Users\Public\winrdpd-test.wav");
+    let path = &public("winrdpd-test.wav");
     fs::write(path, wave).unwrap();
 
     let mut client = log_in().await;
