@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE};
+use windows::Win32::Foundation::{
+    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE,
+};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
@@ -21,6 +23,7 @@ use windows::core::{HSTRING, Result, w};
 
 use super::files;
 use super::registration;
+use super::relock;
 use super::{Mode, NAME, WITHOUT_NLA};
 
 /// Must lie next to the program that installs.
@@ -72,7 +75,7 @@ pub fn install(mode: Mode) -> std::result::Result<(), Box<dyn Error>> {
         None => manager.create(&command(&executable, mode))?,
     };
     service.start()?;
-    service.wait_for(SERVICE_RUNNING)
+    service.wait_for(SERVICE_RUNNING, TIMEOUT)
 }
 
 /// Whether Windows lets a service press Ctrl+Alt+Del, which some lock screens ask for.
@@ -253,19 +256,25 @@ impl Handle {
         let mut status = SERVICE_STATUS::default();
         // SAFETY: the handle is open and the out pointer is a live local.
         match unsafe { ControlService(self.0, SERVICE_CONTROL_STOP, &mut status) } {
-            Err(error) if error.code() != ERROR_SERVICE_NOT_ACTIVE.to_hresult() => {
+            Err(error)
+                if ![ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_CANNOT_ACCEPT_CTRL]
+                    .iter()
+                    .any(|expected| error.code() == expected.to_hresult()) =>
+            {
                 Err(error.into())
             }
-            _ => self.wait_for(SERVICE_STOPPED),
+            // It may be stopping already. Before it ends, it locks a desktop that a login opened.
+            _ => self.wait_for(SERVICE_STOPPED, relock::LONGEST + TIMEOUT),
         }
     }
 
     fn wait_for(
         &self,
         state: SERVICE_STATUS_CURRENT_STATE,
+        limit: Duration,
     ) -> std::result::Result<(), Box<dyn Error>> {
         let start = Instant::now();
-        while start.elapsed() < TIMEOUT {
+        while start.elapsed() < limit {
             let mut status = SERVICE_STATUS::default();
             // SAFETY: the handle is open and the out pointer is a live local.
             unsafe { QueryServiceStatus(self.0, &mut status) }?;

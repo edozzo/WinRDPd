@@ -2,9 +2,9 @@
 
 use windows::Win32::Foundation::{ERROR_NO_TOKEN, HANDLE};
 use windows::Win32::System::RemoteDesktop::{
-    WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTSConnectSessionW, WTSDisconnectSession,
-    WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW,
-    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
+    WTS_SESSION_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSConnectSessionW,
+    WTSDisconnectSession, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+    WTSINFOEXW, WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
 };
 use windows::core::{Error, Owned, PWSTR, Result, w};
 
@@ -22,6 +22,17 @@ pub enum Access {
     OtherUser,
     /// Windows is just changing the session.
     Changing,
+}
+
+/// What a session shows of the desktop of a user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Desktop {
+    Open,
+    /// The session shows the lock or login screen, or belongs to somebody else.
+    Closed,
+    /// Windows does not know. This proves neither that somebody can use the desktop nor that
+    /// nobody can.
+    Unclear,
 }
 
 /// The console is open to its own user, and to everybody admitted while nobody is logged in.
@@ -70,30 +81,49 @@ pub fn show(user: &Sid) -> Result<()> {
     Ok(())
 }
 
-/// Whether the console shows the desktop of this user right now. Unclear cases count as closed.
+/// Whether the console shows the desktop of this user right now. Unclear cases do not count, so that
+/// the desktop is rather locked once too often.
 pub fn is_open_to(user: &Sid) -> bool {
     matches!(open_to(user), Ok(Access::Own(session))
-        if shows_desktop(session, user).unwrap_or(false))
+        if matches!(desktop(session, user), Ok(Desktop::Open)))
 }
 
-/// Whether the console shows the desktop of this user, and not the lock or login screen.
-pub fn shows_desktop(session: u32, user: &Sid) -> Result<bool> {
-    Ok(owner(session)?.as_ref() == Some(user) && !is_locked(session)?)
+pub fn desktop(session: u32, user: &Sid) -> Result<Desktop> {
+    if owner(session)?.as_ref() == Some(user) {
+        lock_state(session)
+    } else {
+        Ok(Desktop::Closed)
+    }
 }
 
-fn is_locked(session: u32) -> Result<bool> {
+fn lock_state(session: u32) -> Result<Desktop> {
     let mut buffer = PWSTR::null();
     let mut size = 0;
-    // SAFETY: the out pointers are live locals. This class returns a WTSINFOEXW, whose only level
-    // has this form. It is copied before it is freed.
+    // SAFETY: the out pointers are live locals. On success they describe a buffer, which is read
+    // only if it is large enough for the structure, and freed afterwards. Level 1 is the only form
+    // of the structure, and its fields are plain numbers.
     unsafe {
         WTSQuerySessionInformationW(None, session, WTSSessionInfoEx, &mut buffer, &mut size)?;
-        let flags = (*buffer.0.cast::<WTSINFOEXW>())
-            .Data
-            .WTSInfoExLevel1
-            .SessionFlags;
+        let state = if size as usize >= size_of::<WTSINFOEXW>() {
+            let info = &*buffer.0.cast::<WTSINFOEXW>();
+            meaning(info.Level, info.Data.WTSInfoExLevel1.SessionFlags)
+        } else {
+            Desktop::Unclear
+        };
         WTSFreeMemory(buffer.0.cast());
-        Ok(flags == WTS_SESSIONSTATE_LOCK as i32)
+        Ok(state)
+    }
+}
+
+/// Anything but the two documented answers is unclear, above all `WTS_SESSIONSTATE_UNKNOWN`, which
+/// disconnected sessions report.
+fn meaning(level: u32, flags: i32) -> Desktop {
+    const LOCKED: i32 = WTS_SESSIONSTATE_LOCK as i32;
+    const UNLOCKED: i32 = WTS_SESSIONSTATE_UNLOCK as i32;
+    match (level, flags) {
+        (1, LOCKED) => Desktop::Closed,
+        (1, UNLOCKED) => Desktop::Open,
+        _ => Desktop::Unclear,
     }
 }
 
@@ -137,5 +167,38 @@ fn all() -> Result<Vec<u32>> {
             .collect();
         WTSFreeMemory(sessions.cast());
         Ok(numbers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+
+    use super::*;
+
+    #[test]
+    fn only_documented_answers_have_a_meaning() {
+        for (level, flags, expected) in [
+            (1, 0, Desktop::Closed),
+            (1, 1, Desktop::Open),
+            // WTS_SESSIONSTATE_UNKNOWN.
+            (1, -1, Desktop::Unclear),
+            (1, 2, Desktop::Unclear),
+            (1, i32::MIN, Desktop::Unclear),
+            (0, 0, Desktop::Unclear),
+            (2, 1, Desktop::Unclear),
+        ] {
+            assert_eq!(meaning(level, flags), expected, "{level} {flags}");
+        }
+    }
+
+    #[test]
+    fn windows_answers_in_the_expected_form() {
+        let mut session = 0;
+        // SAFETY: the out pointer is a live local.
+        unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.unwrap();
+        // The answer depends on where the test runs. An unknown session is an error.
+        lock_state(session).unwrap();
+        assert!(lock_state(NO_SESSION - 1).is_err());
     }
 }

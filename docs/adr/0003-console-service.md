@@ -53,6 +53,13 @@ When a user logs in, the service:
 
 When the client leaves, the service locks the desktop, unless it was open before the login. Otherwise a login from afar would leave the computer open to whoever is in front of it. A program with the rights of the user does this, because Windows accepts it from no other.
 
+The duty to lock ends only when Windows reports the desktop as locked, or when a limit is over:
+
+- A login may still finish after the client left, so the service waits up to 40 seconds for the desktop.
+- Once the desktop is open, a failed attempt is repeated every second for 30 seconds. The service then writes a warning to its log and stops trying. The next login of the same user takes the duty up again.
+- If Windows does not tell whether the desktop is locked, that proves neither. The service tries to lock it, and does not press Ctrl+Alt+Del for a login.
+- A service that stops completes the duty first. It reports `SERVICE_STOP_PENDING` and needs less than 80 seconds, usually less than one.
+
 If another user takes the console later, the client is disconnected. After five failed logins an address is refused for ten minutes.
 
 With NLA, a credential provider hands the credentials to the login screen. That is the [documented interface](https://learn.microsoft.com/en-us/windows/win32/secauthn/credential-providers-in-windows). It is a DLL that Windows loads into the login screen, so it must stay very small. The service creates a named pipe for it only while a login waits. Only SYSTEM can open the pipe, and only a login screen in the console session gets the credentials. They serve once and expire after 30 seconds. UAC prompts are not affected. Typing the password through `SendInput`, as the experiment did, depends on what is on the screen and is not acceptable for real use.
@@ -76,6 +83,9 @@ With NLA, a credential provider hands the credentials to the login screen. That 
 - A user cannot type the password of another user into the login screen and continue as that user: the client is then disconnected and must log in again.
 - Windows ignores Win+L from `SendInput`. Lock through Ctrl+Alt+Del.
 - Memory that held a password is not wiped in every place.
+- The desktop stays open if the service crashes or is killed before it locked it, or if every attempt fails. The log tells about the second case only.
+- If Windows did not tell whether the desktop was open before the login, it is locked afterwards, even if somebody was using it.
+- When another user takes the console, the session of the first one goes to the background without a lock. Returning to it normally needs the password. That is not tested.
 - Ctrl+Alt+Del needs the Windows policy `SoftwareSASGeneration`. Where it does not include services, the installer warns and changes nothing.
 - Whoever is at the physical screen sees everything the client does, but gets no sign that a client is connected. `winrdpd serve` has a window for that, the service has none.
 - Images pass through a pipe uncompressed. Shared memory would be faster, if measurements ever ask for it.

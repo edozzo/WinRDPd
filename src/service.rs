@@ -26,8 +26,9 @@ use windows::Win32::Foundation::{ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows::Win32::Security::Authentication::Identity::SendSAS;
 use windows::Win32::System::Services::{
     RegisterServiceCtrlHandlerW, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING,
-    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
-    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
+    SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING,
+    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+    StartServiceCtrlDispatcherW,
 };
 use windows::core::{HSTRING, PWSTR};
 
@@ -41,7 +42,7 @@ use crate::server::Identity;
 use offer::{Offer, Progress};
 use process::Child;
 use relock::Relock;
-use sessions::Access;
+use sessions::{Access, Desktop};
 
 /// Whether clients must prove who they are before they see anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +88,14 @@ extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
     };
     report(status, SERVICE_RUNNING, true);
     log("service started");
-    let result = supervise();
+    let mut relock = Relock::default();
+    let result = supervise(&mut relock);
+    if relock.is_pending() {
+        // After this nobody would lock the desktop any more.
+        log("locking the desktop before the service ends");
+        report(status, SERVICE_STOP_PENDING, true);
+        relock.finish();
+    }
     match &result {
         Ok(()) => log("service stopped"),
         Err(error) => log(&format!("service failed: {error}")),
@@ -96,17 +104,24 @@ extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
 }
 
 fn report(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, good: bool) {
+    let is_ending = state == SERVICE_STOP_PENDING;
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
-        dwControlsAccepted: SERVICE_ACCEPT_STOP,
+        dwControlsAccepted: if is_ending { 0 } else { SERVICE_ACCEPT_STOP },
         dwWin32ExitCode: if good {
             NO_ERROR.0
         } else {
             ERROR_SERVICE_SPECIFIC_ERROR.0
         },
         dwServiceSpecificExitCode: u32::from(!good),
-        ..Default::default()
+        // One step, and how long it may take.
+        dwCheckPoint: is_ending.into(),
+        dwWaitHint: if is_ending {
+            relock::LONGEST.as_millis() as u32
+        } else {
+            0
+        },
     };
     // SAFETY: the handle comes from the service manager and the status is a live local.
     if let Err(error) = unsafe { SetServiceStatus(handle, &status) } {
@@ -114,16 +129,15 @@ fn report(handle: SERVICE_STATUS_HANDLE, state: SERVICE_STATUS_CURRENT_STATE, go
     }
 }
 
-fn supervise() -> Result<(), Box<dyn Error>> {
+fn supervise(relock: &mut Relock) -> Result<(), Box<dyn Error>> {
     // The installer writes the mode into the command line of the service. Anything unknown is safe.
     let mode = match std::env::args().nth(2).as_deref() {
         Some(WITHOUT_NLA) => Mode::WithoutNla,
         _ => Mode::Nla,
     };
     let directory = files::own_directory()?;
-    let mut relock = Relock::default();
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = supervise_once(&files::read_identity(&directory)?, mode, &mut relock) {
+        if let Err(error) = supervise_once(&files::read_identity(&directory)?, mode, relock) {
             log(&format!("restarting the network process: {error}"));
         }
         // The end of the network process ends the connection too.
@@ -203,19 +217,19 @@ fn supervise_once(
                 domain,
                 password,
             }) => {
-                let result = Entry::new(Credentials {
+                let credentials = Credentials {
                     username,
                     password,
                     domain: Some(domain),
-                });
+                };
+                let result = Entry::new(credentials, relock);
                 if let Err(error) = &result {
                     log(&format!("login refused: {error}"));
+                    // Whoever was admitted before no longer sees the desktop.
+                    relock.left();
                 }
                 entry = result.ok();
                 viewer = entry.as_ref().map(|entry| entry.user.clone());
-                if let Some(entry) = &entry {
-                    relock.arrived(&entry.user, entry.was_open);
-                }
                 console.failure = None;
                 user_process.failure = None;
                 let answer = ToNetwork::Answer {
@@ -251,13 +265,11 @@ fn press_secure_attention() {
 struct Entry {
     user: Sid,
     offer: Offer,
-    /// Whether the console showed the desktop of the user before the login.
-    was_open: bool,
 }
 
 impl Entry {
     /// Checks the credentials and brings the user to the console.
-    fn new(credentials: Credentials) -> Result<Self, Box<dyn Error>> {
+    fn new(credentials: Credentials, relock: &mut Relock) -> Result<Self, Box<dyn Error>> {
         let account = account::verify(&credentials)?;
         if !account.may_connect()? {
             return Err("the account is neither an administrator nor a remote desktop user".into());
@@ -270,18 +282,26 @@ impl Entry {
             password: credentials.password.clone(),
         })?;
         let was_open = sessions::is_open_to(&user);
-        sessions::show(&user)?;
-        Ok(Self {
-            user,
-            offer,
-            was_open,
-        })
+        let shown = sessions::show(&user);
+        // Windows may have changed the session even if it reports an error. Only somebody else at the
+        // console proves that it did not. An earlier duty to lock is then still the right one.
+        if shown.is_ok() || !matches!(sessions::open_to(&user), Ok(Access::OtherUser)) {
+            relock.arrived(&user, was_open);
+        }
+        shown?;
+        Ok(Self { user, offer })
     }
 
     /// Passes the lock or login screen. Returns whether there is more to do.
     fn advance(&mut self, session: u32) -> Result<bool, Box<dyn Error>> {
-        if sessions::shows_desktop(session, &self.user)? {
-            return Ok(false);
+        match sessions::desktop(session, &self.user)? {
+            Desktop::Open => return Ok(false),
+            Desktop::Closed => {}
+            // Ctrl+Alt+Del would disturb a desktop that is open. The next look may tell more.
+            Desktop::Unclear if self.offer.is_expired() => {
+                return Err("Windows does not tell whether the desktop is locked".into());
+            }
+            Desktop::Unclear => return Ok(true),
         }
         match self.offer.advance(session)? {
             Progress::Wait => Ok(true),

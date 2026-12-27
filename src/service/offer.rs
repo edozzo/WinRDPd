@@ -52,9 +52,13 @@ impl Offer {
         })
     }
 
+    pub fn is_expired(&self) -> bool {
+        self.since.elapsed() > LIFETIME
+    }
+
     /// Hands the credentials over once a login screen in this session asks for them.
     pub fn advance(&mut self, session: u32) -> io::Result<Progress> {
-        if self.since.elapsed() > LIFETIME {
+        if self.is_expired() {
             return Ok(Progress::GiveUp);
         }
         if self.taken {
