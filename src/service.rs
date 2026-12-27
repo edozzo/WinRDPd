@@ -4,12 +4,15 @@
 
 #![allow(unsafe_code, reason = "service APIs are only reachable through FFI")]
 
+mod event;
 pub mod files;
 pub mod install;
 mod offer;
+mod origin;
 mod process;
 mod registration;
 mod relock;
+mod rights;
 mod security;
 mod sessions;
 
@@ -34,11 +37,13 @@ use windows::core::{HSTRING, PWSTR};
 
 use ironrdp_server::Credentials;
 
-use crate::account::{self, Sid};
-use crate::handover::Handover;
+use crate::account::{self, Account, Sid};
+use crate::attempts::Door;
+use crate::handover::{self, Handover};
 use crate::ipc::{self, FromNetwork, ToNetwork};
 use crate::log::log;
 use crate::server::Identity;
+use event::Event;
 use offer::{Offer, Progress};
 use process::Child;
 use relock::Relock;
@@ -58,6 +63,9 @@ const POLL: Duration = Duration::from_millis(250);
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static UNBLOCK: AtomicBool = AtomicBool::new(false);
+/// Tells the service to lift all blocks. The first number that Windows leaves to services.
+const CONTROL_UNBLOCK: u32 = 128;
 
 /// Runs until the service stops. Only the service manager can start this.
 pub fn dispatch() -> windows::core::Result<()> {
@@ -75,8 +83,10 @@ pub fn dispatch() -> windows::core::Result<()> {
 }
 
 extern "system" fn control(code: u32) {
-    if code == SERVICE_CONTROL_STOP {
-        STOP.store(true, Ordering::Relaxed);
+    match code {
+        SERVICE_CONTROL_STOP => STOP.store(true, Ordering::Relaxed),
+        CONTROL_UNBLOCK => UNBLOCK.store(true, Ordering::Relaxed),
+        _ => {}
     }
 }
 
@@ -136,12 +146,17 @@ fn supervise(relock: &mut Relock) -> Result<(), Box<dyn Error>> {
         _ => Mode::Nla,
     };
     let directory = files::own_directory()?;
+    // Outlives the network process, so that a crash lifts no block.
+    let mut door = Door::default();
     while !STOP.load(Ordering::Relaxed) {
-        if let Err(error) = supervise_once(&files::read_identity(&directory)?, mode, relock) {
+        if let Err(error) =
+            supervise_once(&files::read_identity(&directory)?, mode, relock, &mut door)
+        {
             log(&format!("restarting the network process: {error}"));
         }
         // The end of the network process ends the connection too.
         relock.left();
+        door.left();
         relock.advance();
         let failed = Instant::now();
         while !STOP.load(Ordering::Relaxed) && failed.elapsed() < RESTART_DELAY {
@@ -157,6 +172,7 @@ fn supervise_once(
     identity: &Identity,
     mode: Mode,
     relock: &mut Relock,
+    door: &mut Door,
 ) -> Result<(), Box<dyn Error>> {
     let mut network = Network::start(identity, mode)?;
     let mut viewer: Option<Sid> = None;
@@ -210,7 +226,33 @@ fn supervise_once(
             }
         }
         relock.advance();
+        if UNBLOCK.swap(false, Ordering::Relaxed) {
+            door.forget();
+            event::report(Event::BlocksLifted, "an administrator lifted all blocks");
+        }
         match network.messages.recv_timeout(POLL) {
+            Ok(FromNetwork::Arrived { arrival, client }) => {
+                // The least trusted process may say anything.
+                let known = origin::is_connected(client, network.child.id(), crate::ADDRESS.port());
+                let allowed = match known {
+                    Ok(true) => door.arrived((*client.ip()).into(), Instant::now()),
+                    Ok(false) => {
+                        door.left();
+                        log(&format!("there is no connection from {client}"));
+                        false
+                    }
+                    Err(error) => {
+                        door.left();
+                        log(&format!("cannot check the address of a client: {error}"));
+                        false
+                    }
+                };
+                network.tell(ToNetwork::Welcome { arrival, allowed })?;
+            }
+            Ok(FromNetwork::Failed) => {
+                door.failed(Instant::now());
+                report_block(door);
+            }
             Ok(FromNetwork::LogIn {
                 login,
                 username,
@@ -222,9 +264,11 @@ fn supervise_once(
                     password,
                     domain: Some(domain),
                 };
-                let result = Entry::new(credentials, relock);
+                let result = admit(&credentials, door)
+                    .and_then(|account| Entry::new(&account, credentials, relock));
                 if let Err(error) = &result {
                     log(&format!("login refused: {error}"));
+                    report_block(door);
                     // Whoever was admitted before no longer sees the desktop.
                     relock.left();
                 }
@@ -239,6 +283,7 @@ fn supervise_once(
                 network.tell(answer)?;
             }
             Ok(FromNetwork::Left) => {
+                door.left();
                 relock.left();
                 viewer = None;
                 entry = None;
@@ -261,6 +306,32 @@ fn press_secure_attention() {
     unsafe { SendSAS(false) };
 }
 
+/// Tells the administrator once, because nobody can fail again while the block lasts.
+fn report_block(door: &mut Door) {
+    if let Some(client) = door.newly_blocked(Instant::now()) {
+        let text = format!("{client} is blocked after too many failed logins");
+        event::report(Event::AddressBlocked, &text);
+    }
+}
+
+/// Lets Windows check the password, and decides whether the account may connect.
+fn admit(credentials: &Credentials, door: &mut Door) -> Result<Account, Box<dyn Error>> {
+    let domain = credentials.domain.as_deref().unwrap_or_default();
+    if !door.may_try(domain, &credentials.username, Instant::now()) {
+        return Err("too many failed logins from this address".into());
+    }
+    let account = account::verify(credentials)?;
+    if !account.may_connect()? {
+        return Err("the account is neither an administrator nor a remote desktop user".into());
+    }
+    // An error means that nobody knows, which must not let anybody in.
+    if rights::is_remote_logon_denied(&account)? {
+        return Err("a policy of Windows denies the account to log on from afar".into());
+    }
+    door.succeeded(domain, &credentials.username, Instant::now());
+    Ok(account)
+}
+
 /// A verified user on the way to the desktop.
 struct Entry {
     user: Sid,
@@ -268,18 +339,23 @@ struct Entry {
 }
 
 impl Entry {
-    /// Checks the credentials and brings the user to the console.
-    fn new(credentials: Credentials, relock: &mut Relock) -> Result<Self, Box<dyn Error>> {
-        let account = account::verify(&credentials)?;
-        if !account.may_connect()? {
-            return Err("the account is neither an administrator nor a remote desktop user".into());
-        }
+    /// Brings an admitted user to the console.
+    fn new(
+        account: &Account,
+        credentials: Credentials,
+        relock: &mut Relock,
+    ) -> Result<Self, Box<dyn Error>> {
         let user = account.sid()?;
         let (domain, username) = user.names()?;
-        let offer = Offer::new(&Handover {
+        event::report(
+            Event::LoginAccepted,
+            &format!("login accepted: {domain}\\{username}"),
+        );
+        let offer = Offer::new(Handover {
             domain,
             username,
             password: credentials.password.clone(),
+            expires: handover::expiry(),
         })?;
         let was_open = sessions::is_open_to(&user);
         let shown = sessions::show(&user);

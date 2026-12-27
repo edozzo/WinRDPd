@@ -41,7 +41,7 @@ use window::Closed;
 /// Microsoft listener.
 const ADDRESS: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3390);
 
-const USAGE: &str = "usage: winrdpd [serve | install [without-nla] | uninstall]";
+const USAGE: &str = "usage: winrdpd [serve | install [without-nla] | unblock | uninstall]";
 
 fn main() -> Result<(), Box<dyn Error>> {
     match std::env::args().nth(1).as_deref() {
@@ -73,6 +73,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         }
+        Some("unblock") => Ok(service::install::unblock()?),
         Some("uninstall") => {
             if !service::install::uninstall()? {
                 println!("Some files are still in use. Windows deletes them at the next restart.");

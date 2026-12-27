@@ -727,22 +727,53 @@ async fn client_gets_an_answer_when_the_desktop_ends() {
     .await;
 }
 
-struct OnePassword;
+/// Like the service, but with an account of its own.
+#[derive(Default)]
+struct OnePassword {
+    door: std::sync::Mutex<Door>,
+    checks: AtomicUsize,
+}
 
 #[async_trait::async_trait]
 impl Accounts for OnePassword {
     async fn admit(&self, credentials: &Credentials) -> bool {
+        let user = &credentials.username;
+        if !self.door.lock().unwrap().may_try("", user, Instant::now()) {
+            return false;
+        }
+        self.checks.fetch_add(1, Ordering::Relaxed);
         if credentials.password == "slow" {
             std::future::pending::<()>().await;
         }
-        credentials.username == "anna" && credentials.password == "right"
+        let is_right = credentials.username == "anna" && credentials.password == "right";
+        if is_right {
+            let mut door = self.door.lock().unwrap();
+            door.succeeded("", user, Instant::now());
+        }
+        is_right
     }
 
-    fn left(&self) {}
+    fn arrived(&self, client: SocketAddr) -> bool {
+        let mut door = self.door.lock().unwrap();
+        door.arrived(client.ip(), Instant::now())
+    }
+
+    fn failed(&self) {
+        self.door.lock().unwrap().failed(Instant::now());
+    }
+
+    fn left(&self) {
+        self.door.lock().unwrap().left();
+    }
 }
 
 async fn with_form(scenario: impl AsyncFnOnce(Lab)) {
-    with_login(Login::Form(Arc::new(OnePassword)), String::new(), scenario).await;
+    with_login(
+        Login::Form(Arc::new(OnePassword::default())),
+        String::new(),
+        scenario,
+    )
+    .await;
 }
 
 impl Lab {
@@ -839,8 +870,11 @@ async fn password_that_the_client_sends_skips_the_form() {
 
 #[tokio::test]
 async fn guessing_in_the_form_blocks_the_address() {
-    with_form(async |lab| {
-        for tries in [3, 2] {
+    let accounts = Arc::new(OnePassword::default());
+    let login = Login::Form(Arc::clone(&accounts) as _);
+    with_login(login, String::new(), async |lab| {
+        // The third connection has only one attempt left.
+        for tries in [2, 2, 3] {
             let mut client = loop {
                 if let Some(client) = lab.connect_without_nla("").await {
                     break client;
@@ -862,6 +896,7 @@ async fn guessing_in_the_form_blocks_the_address() {
         // Time for the server to notice that the last client left.
         sleep(Duration::from_millis(500)).await;
         assert!(lab.connect_without_nla("right").await.is_none());
+        assert_eq!(accounts.checks.load(Ordering::Relaxed), 5);
         assert_eq!(lab.captures(), 0);
     })
     .await;

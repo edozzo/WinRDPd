@@ -4,6 +4,7 @@
 //! hostile too. A message is a length, a tag and fields in little endian order.
 
 use std::io::{self, Read, Write};
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use crate::capture::{BYTES_PER_PIXEL, Frame};
 use crate::display::PIXEL_LIMIT;
@@ -29,6 +30,8 @@ pub enum ToNetwork {
     },
     /// Answers the login with the same number. The console follows if it was admitted.
     Answer { login: u32, admitted: bool },
+    /// Answers the arrival with the same number.
+    Welcome { arrival: u32, allowed: bool },
     /// The client must leave.
     End,
     /// Handles, valid in the receiving process, of the pipes to a new console helper.
@@ -49,6 +52,13 @@ pub enum FromNetwork {
         domain: String,
         password: String,
     },
+    /// A client connected and asks whether it may try to log in.
+    Arrived {
+        arrival: u32,
+        client: SocketAddrV4,
+    },
+    /// Windows refused the client during NLA, before there was anything to ask the service.
+    Failed,
     /// The client left, and nothing needs the console any more.
     Left,
     /// The client pressed Ctrl+Alt+Del.
@@ -219,6 +229,11 @@ impl Message for ToNetwork {
                 output.push((*admitted).into());
             }
             Self::End => output.push(3),
+            Self::Welcome { arrival, allowed } => {
+                output.push(5);
+                output.extend_from_slice(&arrival.to_le_bytes());
+                output.push((*allowed).into());
+            }
         }
     }
 
@@ -241,6 +256,10 @@ impl Message for ToNetwork {
             4 => Self::Session {
                 read: input.u64()?,
                 write: input.u64()?,
+            },
+            5 => Self::Welcome {
+                arrival: input.u32()?,
+                allowed: input.bool()?,
             },
             _ => return None,
         })
@@ -270,6 +289,13 @@ impl Message for FromNetwork {
                 }
             }
             Self::Left => output.push(3),
+            Self::Arrived { arrival, client } => {
+                output.push(4);
+                output.extend_from_slice(&arrival.to_le_bytes());
+                output.extend_from_slice(&client.ip().octets());
+                output.extend_from_slice(&client.port().to_le_bytes());
+            }
+            Self::Failed => output.push(5),
         }
     }
 
@@ -284,6 +310,11 @@ impl Message for FromNetwork {
                 password: input.text()?,
             },
             3 => Self::Left,
+            4 => Self::Arrived {
+                arrival: input.u32()?,
+                client: SocketAddrV4::new(Ipv4Addr::from(input.array::<4>()?), input.u16()?),
+            },
+            5 => Self::Failed,
             _ => return None,
         })
     }
@@ -731,6 +762,23 @@ mod tests {
             ToNetwork::Session { read: 5, write: 6 }
         ));
         assert!(matches!(round_trip(&ToNetwork::End), ToNetwork::End));
+        let welcome = ToNetwork::Welcome {
+            arrival: 7,
+            allowed: true,
+        };
+        assert!(matches!(
+            round_trip(&welcome),
+            ToNetwork::Welcome {
+                arrival: 7,
+                allowed: true
+            }
+        ));
+        let arrived = FromNetwork::Arrived {
+            arrival: 7,
+            client: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 50000),
+        };
+        assert!(round_trip(&arrived) == arrived);
+        assert!(round_trip(&FromNetwork::Failed) == FromNetwork::Failed);
         let FromConsole::Image(frame) = round_trip(&FromConsole::Image(Frame {
             width: 2,
             height: 1,

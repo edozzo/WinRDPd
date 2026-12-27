@@ -23,9 +23,9 @@ use windows::Win32::System::JobObjects::{
 };
 use windows::Win32::System::SystemServices::SE_GROUP_INTEGRITY;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken,
-    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, GetCurrentProcess, GetProcessId,
+    OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
 };
 use windows::core::{Error, HSTRING, PWSTR, Result, w};
 
@@ -69,6 +69,11 @@ impl Child {
         let (input, output) = pipe()?;
         let desktop = "winsta0\\default";
         start(user.token(), "lock", desktop, input.into(), output.into())
+    }
+
+    pub fn id(&self) -> u32 {
+        // SAFETY: the handle is open.
+        unsafe { GetProcessId(raw(&self.process)) }
     }
 
     pub fn is_running(&self) -> bool {

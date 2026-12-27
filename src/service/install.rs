@@ -24,7 +24,7 @@ use windows::core::{HSTRING, Result, w};
 use super::files;
 use super::registration;
 use super::relock;
-use super::{Mode, NAME, WITHOUT_NLA};
+use super::{CONTROL_UNBLOCK, Mode, NAME, WITHOUT_NLA};
 
 /// Must lie next to the program that installs.
 const LIBRARY: &str = "winrdpd_login.dll";
@@ -76,6 +76,16 @@ pub fn install(mode: Mode) -> std::result::Result<(), Box<dyn Error>> {
     };
     service.start()?;
     service.wait_for(SERVICE_RUNNING, TIMEOUT)
+}
+
+/// Lets everybody try to log in again who was blocked after too many failures.
+pub fn unblock() -> Result<()> {
+    let service = Handle::manager()?
+        .service()?
+        .ok_or(ERROR_SERVICE_DOES_NOT_EXIST)?;
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: the handle is open and the out pointer is a live local.
+    unsafe { ControlService(service.0, CONTROL_UNBLOCK, &mut status) }
 }
 
 /// Whether Windows lets a service press Ctrl+Alt+Del, which some lock screens ask for.

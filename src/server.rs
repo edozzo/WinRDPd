@@ -9,7 +9,7 @@ use std::error::Error;
 use std::net::{SocketAddr, TcpListener};
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout;
@@ -30,7 +30,7 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 
-use crate::attempts::Attempts;
+use crate::attempts::Door;
 use crate::capture::{self, BYTES_PER_PIXEL, Frame, Update};
 use crate::display;
 use crate::input::{self, Control, Session};
@@ -146,15 +146,54 @@ pub enum Login {
 pub trait Accounts: Send + Sync {
     /// The name in the credentials is only a claim, which their password must prove.
     async fn admit(&self, credentials: &Credentials) -> bool;
+    /// A client connected. Returns whether it may try to log in. Nobody else is served meanwhile, so
+    /// this may wait for a short time.
+    fn arrived(&self, client: SocketAddr) -> bool;
+    /// NLA refused the client without a call of [`Self::admit`].
+    fn failed(&self);
+    /// The client passed NLA.
+    fn passed(&self) {}
     /// Runs after every connection, admitted or not.
     fn left(&self);
 }
 
-/// Remembers for the attempt limit whether the current client was admitted.
+/// The only account of [`Login::Password`], which IronRDP checks.
+#[derive(Default)]
+struct Disposable(Mutex<Door>);
+
+impl Disposable {
+    fn door(&self) -> MutexGuard<'_, Door> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl Accounts for Disposable {
+    async fn admit(&self, _credentials: &Credentials) -> bool {
+        false
+    }
+
+    fn arrived(&self, client: SocketAddr) -> bool {
+        self.door().arrived(client.ip(), Instant::now())
+    }
+
+    fn failed(&self) {
+        self.door().may_try("", USERNAME, Instant::now());
+    }
+
+    fn passed(&self) {
+        self.door().succeeded("", USERNAME, Instant::now());
+    }
+
+    fn left(&self) {
+        self.door().left();
+    }
+}
+
+/// Remembers whether the current client was already counted.
 struct Validator {
     accounts: Arc<dyn Accounts>,
-    tried: Arc<AtomicBool>,
-    admitted: Arc<AtomicBool>,
+    asked: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -163,10 +202,8 @@ impl CredentialValidator for Validator {
         &self,
         credentials: &Credentials,
     ) -> Result<CredentialDecision, CredentialValidationError> {
-        // First, because a timeout may cancel this function before the answer.
-        self.tried.store(true, Ordering::Relaxed);
+        self.asked.store(true, Ordering::Relaxed);
         let admitted = self.accounts.admit(credentials).await;
-        self.admitted.store(admitted, Ordering::Relaxed);
         // The client must not learn whether the password or the authorization failed.
         Ok(if admitted {
             CredentialDecision::Accept
@@ -246,8 +283,7 @@ where
     // The handle exists only once the server that owns the display is built.
     let disconnect = Arc::new(OnceLock::new());
     let resized = Resized::default();
-    let tried = Arc::new(AtomicBool::new(false));
-    let admitted = Arc::new(AtomicBool::new(false));
+    let asked = Arc::new(AtomicBool::new(false));
     let resize = screen.resize.clone();
     let clipboard = screen.clipboard.clone();
     let sound = screen.sound.clone();
@@ -303,12 +339,11 @@ where
             connections: connections.clone(),
             peer,
             resized,
-            attempts: Attempts::default(),
-            tried: Arc::clone(&tried),
-            admitted: Arc::clone(&admitted),
+            refused: false,
+            asked: Arc::clone(&asked),
             accounts: match &login {
-                Login::Password(_) => None,
-                Login::Windows(accounts) | Login::Form(accounts) => Some(Arc::clone(accounts)),
+                Login::Password(_) => Arc::new(Disposable::default()),
+                Login::Windows(accounts) | Login::Form(accounts) => Arc::clone(accounts),
             },
             resize,
             gate: gate.clone(),
@@ -325,11 +360,7 @@ where
         })),
         Login::Windows(accounts) => {
             rdp.set_credssp_backend(CredsspBackend::Windows);
-            rdp.set_credential_validator(Some(Arc::new(Validator {
-                accounts,
-                tried,
-                admitted,
-            })));
+            rdp.set_credential_validator(Some(Arc::new(Validator { accounts, asked })));
         }
         Login::Form(_) => {
             let gate = gate.ok_or("no login form")?;
@@ -349,12 +380,11 @@ struct Handler {
     connections: Connections,
     peer: watch::Sender<Option<SocketAddr>>,
     resized: Resized,
-    attempts: Attempts,
-    /// Whether the current client sent credentials. Also set by the [`Validator`].
-    tried: Arc<AtomicBool>,
-    /// Set by the [`Validator`], or here if the password alone decides.
-    admitted: Arc<AtomicBool>,
-    accounts: Option<Arc<dyn Accounts>>,
+    /// The current client may not try to log in.
+    refused: bool,
+    /// Set by the [`Validator`], which passes the credentials on.
+    asked: Arc<AtomicBool>,
+    accounts: Arc<dyn Accounts>,
     resize: Option<Resize>,
     /// Exists only without NLA.
     gate: Option<Gate>,
@@ -363,32 +393,33 @@ struct Handler {
 impl ConnectionHandler for Handler {
     fn on_accept(&mut self, peer: SocketAddr) -> bool {
         let connection = self.connections.serve_latest();
-        if let Some(gate) = self.gate.clone() {
+        self.refused = !self.accounts.arrived(peer);
+        if self.refused {
+            log(&format!("refused: peer={peer}"));
+        }
+        if let Some(gate) = &self.gate {
             // With NLA the login itself is refused, and the client learns why.
-            if self.logon_refusal(peer).is_some() {
+            if self.refused {
+                self.accounts.left();
                 return false;
             }
             gate.reset();
             connection.must_log_in_within(LOGIN_LIMIT);
         }
         self.peer.send_replace(Some(peer));
-        self.tried.store(false, Ordering::Relaxed);
-        self.admitted.store(false, Ordering::Relaxed);
+        self.asked.store(false, Ordering::Relaxed);
         true
     }
 
-    fn logon_refusal(&mut self, peer: SocketAddr) -> Option<NStatusCode> {
-        let blocked = self.attempts.is_blocked(peer.ip(), Instant::now());
-        if blocked {
-            log(&format!("too many failed logins: peer={peer}"));
-        }
-        blocked.then_some(NStatusCode::ACCOUNT_LOCKED_OUT)
+    fn logon_refusal(&mut self, _peer: SocketAddr) -> Option<NStatusCode> {
+        self.refused.then_some(NStatusCode::ACCOUNT_LOCKED_OUT)
     }
 
     fn on_authenticated(&mut self, success: bool, reason: Option<&str>) {
-        self.tried.store(true, Ordering::Relaxed);
-        if self.accounts.is_none() {
-            self.admitted.store(success, Ordering::Relaxed);
+        if success {
+            self.accounts.passed();
+        } else if !self.refused && !self.asked.load(Ordering::Relaxed) {
+            self.accounts.failed();
         }
         let peer = *self.peer.borrow();
         log(&format!(
@@ -415,21 +446,7 @@ impl ConnectionHandler for Handler {
     ) -> PostConnectionAction {
         // The client may have left in the middle of a change of size.
         self.resized.take();
-        if let Some(accounts) = &self.accounts {
-            accounts.left();
-        }
-        if let Some(gate) = &self.gate {
-            if gate.is_admitted() {
-                self.attempts.succeeded(peer.ip());
-            }
-            for _ in 0..gate.failures() {
-                self.attempts.failed(peer.ip(), Instant::now());
-            }
-        } else if self.admitted.load(Ordering::Relaxed) {
-            self.attempts.succeeded(peer.ip());
-        } else if self.tried.load(Ordering::Relaxed) {
-            self.attempts.failed(peer.ip(), Instant::now());
-        }
+        self.accounts.left();
         // Clients that close their window often end with a reset, so an error is not a fault.
         log(&format!(
             "closed: peer={peer} duration={duration:.1?} error={error:?}"

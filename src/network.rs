@@ -37,6 +37,8 @@ const FALLBACK_SIZE: (u32, u32) = (1024, 768);
 const WAITING_ORDERS: usize = 64 * 1024;
 /// How long the last messages may take to reach the service.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+/// How long the service may take to answer a new client.
+const WELCOME_LIMIT: Duration = Duration::from_secs(5);
 /// How often a waiting image looks whether the client took the one before.
 const VIEWER_PAUSE: Duration = Duration::from_millis(2);
 
@@ -86,6 +88,7 @@ fn serve(address: SocketAddr, mut input: File, output: Arc<Outbox>) -> Result<()
         }
     });
     let (answer, answers) = mpsc::channel(1);
+    let (welcome, welcomes) = sync_mpsc::channel();
     thread::spawn({
         let console = console.clone();
         let (clipboard, sound) = (clipboard.clone(), sound.clone());
@@ -109,6 +112,9 @@ fn serve(address: SocketAddr, mut input: File, output: Arc<Outbox>) -> Result<()
                         }
                         // Fails only when the server is ending.
                         let _ = answer.blocking_send((login, admitted));
+                    }
+                    Ok(ToNetwork::Welcome { arrival, allowed }) => {
+                        let _ = welcome.send((arrival, allowed));
                     }
                     Ok(ToNetwork::End) => {
                         console.close();
@@ -143,6 +149,7 @@ fn serve(address: SocketAddr, mut input: File, output: Arc<Outbox>) -> Result<()
     let accounts = ServiceAccounts {
         output: Arc::clone(&output),
         answers: AsyncMutex::new((0, answers)),
+        welcomes: Mutex::new((0, welcomes)),
     };
     let mut attention = SecureAttention::default();
     let control = Control::new(move |actions| {
@@ -171,6 +178,8 @@ struct ServiceAccounts {
     output: Arc<Outbox>,
     /// The number of the last login, and the answers of the service.
     answers: AsyncMutex<(u32, mpsc::Receiver<(u32, bool)>)>,
+    /// The same for the last client that arrived.
+    welcomes: Mutex<(u32, sync_mpsc::Receiver<(u32, bool)>)>,
 }
 
 #[async_trait::async_trait]
@@ -199,6 +208,34 @@ impl Accounts for ServiceAccounts {
             }
         }
         false
+    }
+
+    fn arrived(&self, client: SocketAddr) -> bool {
+        let SocketAddr::V4(client) = client else {
+            // This server listens to nothing else.
+            return false;
+        };
+        let mut state = self.welcomes.lock().unwrap_or_else(PoisonError::into_inner);
+        let (last, welcomes) = &mut *state;
+        *last = last.wrapping_add(1);
+        let arrival = *last;
+        if tell_service(&self.output, &FromNetwork::Arrived { arrival, client }).is_err() {
+            return false;
+        }
+        let start = Instant::now();
+        // A service that does not answer in time refuses the client.
+        while let Ok((number, allowed)) =
+            welcomes.recv_timeout(WELCOME_LIMIT.saturating_sub(start.elapsed()))
+        {
+            if number == arrival {
+                return allowed;
+            }
+        }
+        false
+    }
+
+    fn failed(&self) {
+        let _ = tell_service(&self.output, &FromNetwork::Failed);
     }
 
     fn left(&self) {
@@ -672,6 +709,7 @@ mod tests {
         let accounts = ServiceAccounts {
             output: Arc::new(Outbox::new(output, WAITING_ORDERS)),
             answers: AsyncMutex::new((0, answers)),
+            welcomes: Mutex::new((0, sync_mpsc::channel().1)),
         };
         let credentials = Credentials {
             username: "user".to_owned(),
@@ -681,6 +719,29 @@ mod tests {
         let answer = accounts.admit(&credentials);
         let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answer).await;
         assert_eq!(answer, Ok(false));
+    }
+
+    #[test]
+    fn only_the_answer_to_the_last_client_counts() {
+        let (service, output) = pipe().unwrap();
+        let (_answer, answers) = mpsc::channel(1);
+        let (welcome, welcomes) = sync_mpsc::channel();
+        let accounts = ServiceAccounts {
+            output: Arc::new(Outbox::new(output, WAITING_ORDERS)),
+            answers: AsyncMutex::new((0, answers)),
+            welcomes: Mutex::new((6, welcomes)),
+        };
+        let client = SocketAddr::from(([192, 0, 2, 1], 50000));
+        // The answer to somebody who left before.
+        welcome.send((6, true)).unwrap();
+        welcome.send((7, false)).unwrap();
+        assert!(!accounts.arrived(client));
+        welcome.send((8, true)).unwrap();
+        assert!(accounts.arrived(client));
+        assert!(!accounts.arrived(SocketAddr::from(([0_u16; 8], 1))));
+        // Without a service nobody gets in.
+        drop((service, welcome));
+        assert!(!accounts.arrived(client));
     }
 
     #[test]

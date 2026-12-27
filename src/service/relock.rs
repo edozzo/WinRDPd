@@ -7,6 +7,7 @@ use std::error::Error;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::event::{self, Event};
 use super::process::Child;
 use super::sessions::{self, Access, Desktop};
 use crate::account::Sid;
@@ -163,7 +164,10 @@ impl Relock {
         }
         match look {
             Look::Open(_) | Look::Unclear(_) => {
-                log("WARNING: gave up locking the desktop. It may be open at the computer.");
+                event::report(
+                    Event::LockFailed,
+                    "WARNING: gave up locking the desktop. It may be open at the computer.",
+                );
                 self.phase = Phase::GaveUp;
             }
             Look::Closed | Look::Absent => {

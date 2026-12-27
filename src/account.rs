@@ -81,19 +81,23 @@ impl Account {
             || self.is_member(WinBuiltinRemoteDesktopUsersSid)?)
     }
 
+    /// Whether the token contains this account or group.
+    pub fn has(&self, sid: PSID) -> Result<bool> {
+        let mut member = BOOL::default();
+        // SAFETY: the caller got the SID from Windows, and the out pointer is a live local. The token
+        // comes from a network logon, which gives the impersonation token needed here.
+        unsafe { CheckTokenMembership(Some(*self.0), sid, &mut member) }?;
+        Ok(member.as_bool())
+    }
+
     fn is_member(&self, group: WELL_KNOWN_SID_TYPE) -> Result<bool> {
         // Elements of u32 satisfy the alignment of a SID.
         let mut buffer = [0_u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u32>())];
         let mut size = size_of_val(&buffer) as u32;
         let sid = PSID(buffer.as_mut_ptr().cast());
-        let mut member = BOOL::default();
-        // SAFETY: the buffer has the maximum size of a SID, and the out pointers are live locals.
-        // The token comes from a network logon, which gives the impersonation token needed here.
-        unsafe {
-            CreateWellKnownSid(group, None, Some(sid), &mut size)?;
-            CheckTokenMembership(Some(*self.0), sid, &mut member)?;
-        }
-        Ok(member.as_bool())
+        // SAFETY: the buffer has the maximum size of a SID, and the size is a live local.
+        unsafe { CreateWellKnownSid(group, None, Some(sid), &mut size) }?;
+        self.has(sid)
     }
 
     pub fn sid(&self) -> Result<Sid> {

@@ -21,7 +21,7 @@ use crate::log::log;
 /// Strangers can hold the only connection for this long. A client that does not read may not see
 /// the end of the form, and then [`super::LOGIN_LIMIT`] ends the connection.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
-/// For each connection. The limit for the address counts all of them.
+/// For each connection. The limit for the address counts across connections.
 const TRIES: u32 = 3;
 
 /// Clones share the state of the current connection.
@@ -69,16 +69,15 @@ impl Gate {
         self.client().keyboard_layout = layout;
     }
 
-    pub fn is_admitted(&self) -> bool {
+    fn is_admitted(&self) -> bool {
         self.client().is_admitted
     }
 
-    pub fn failures(&self) -> u32 {
+    fn failures(&self) -> u32 {
         self.failures.load(Ordering::Relaxed)
     }
 
     async fn try_credentials(&self, credentials: &Credentials) -> bool {
-        // Counted first, because a client that leaves before the answer cancels this function.
         self.failures.fetch_add(1, Ordering::Relaxed);
         let admitted = self.accounts.admit(credentials).await;
         log(&format!("login without NLA: success={admitted}"));
