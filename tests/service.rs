@@ -6,8 +6,10 @@ mod client;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use client::Client;
@@ -32,6 +34,9 @@ const LOGIN: Duration = Duration::from_secs(8);
 
 /// A server that says nothing must end the test.
 const CONNECTION: Duration = Duration::from_secs(30);
+
+/// Far more than the programs of Windows need that the tests run.
+const COMMAND: Duration = Duration::from_secs(15);
 
 /// The account comes from the environment, because no test may know a real password.
 async fn log_in() -> Client {
@@ -62,16 +67,58 @@ fn public(name: &str) -> PathBuf {
     path
 }
 
+/// Runs a program to its end, or ends it after the limit. Blocks the thread.
+fn output_within(mut command: Command, limit: Duration) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take().unwrap();
+    // The program would wait for ever on a full pipe that nobody reads.
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let start = Instant::now();
+    let ended = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if start.elapsed() < limit => thread::sleep(Duration::from_millis(20)),
+            Ok(None) => break Err(io::ErrorKind::TimedOut.into()),
+            Err(error) => break Err(error),
+        }
+    };
+    if ended.is_err() {
+        child.kill()?;
+        child.wait()?;
+    }
+    Ok(Output {
+        status: ended?,
+        stdout: reader.join().unwrap()?,
+        stderr: Vec::new(),
+    })
+}
+
+/// What a program of Windows prints. It must succeed. The runtime goes on in the meantime.
+async fn run(program: &str, arguments: &[&str]) -> String {
+    let mut command = Command::new(program);
+    command.args(arguments);
+    let output = tokio::task::spawn_blocking(move || output_within(command, COMMAND))
+        .await
+        .unwrap()
+        .unwrap_or_else(|error| panic!("{program}: {error}"));
+    assert!(output.status.success(), "{program}: {}", output.status);
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 /// The numbers of the processes of the test user that run this program.
-fn processes(program: &str) -> BTreeSet<u32> {
+async fn processes(program: &str) -> BTreeSet<u32> {
     let user = format!("username eq {}", std::env::var("WINRDPD_USER").unwrap());
-    let output = Command::new("tasklist")
-        .args(["/nh", "/fo", "csv", "/fi", &user])
-        .args(["/fi", &format!("imagename eq {program}")])
-        .output()
-        .unwrap();
+    let image = format!("imagename eq {program}");
+    let arguments = ["/nh", "/fo", "csv", "/fi", &user, "/fi", &image];
     // Without a match there is a line of text instead.
-    String::from_utf8_lossy(&output.stdout)
+    run("tasklist", &arguments)
+        .await
         .lines()
         .filter_map(|line| line.split('"').nth(3)?.parse().ok())
         .collect()
@@ -112,6 +159,25 @@ async fn press(client: &mut Client, keys: &[(u8, KeyboardFlags)]) {
     for pdu in ironrdp_session::encode_fastpath_input(&events).unwrap() {
         client.framed.write_all(&pdu).await.unwrap();
     }
+}
+
+#[test]
+fn program_that_takes_too_long_is_ended() {
+    let mut command = Command::new("ping");
+    command.args(["-n", "60", "127.0.0.1"]);
+    let start = Instant::now();
+    let error = output_within(command, Duration::from_millis(200)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn long_output_of_a_program_arrives() {
+    const LINE: &str = "0123456789012345678901234567890123456789";
+    // More than a pipe holds.
+    let count = ["/c", "for", "/l", "%i", "in", "(1,1,5000)", "do", "@echo"];
+    let output = run("cmd", &[&count[..], &[LINE]].concat()).await;
+    assert_eq!(output.lines().filter(|line| *line == LINE).count(), 5000);
 }
 
 #[tokio::test]
@@ -245,7 +311,7 @@ async fn paste_and_copy(
 ) -> Vec<u8> {
     let mut client = log_in().await;
     watch(&mut client, LOGIN).await;
-    let before = processes(program);
+    let before = processes(program).await;
     run_dialog(&mut client, program).await;
     // Enter.
     press(&mut client, &[(0x1C, NO_FLAGS)]).await;
@@ -263,12 +329,10 @@ async fn paste_and_copy(
     press(&mut client, &[CONTROL, (0x2E, NO_FLAGS)]).await;
     let copied = timeout(Duration::from_secs(10), client.paste(format)).await;
     // Closing the window would ask whether to save. Those that ran before are not ours.
-    let started: Vec<_> = processes(program).difference(&before).copied().collect();
+    let after = processes(program).await;
+    let started: Vec<_> = after.difference(&before).collect();
     assert_eq!(started.len(), 1, "which one did the test start?");
-    let ended = Command::new("taskkill")
-        .args(["/f", "/pid", &started[0].to_string()])
-        .status();
-    assert!(ended.unwrap().success());
+    run("taskkill", &["/f", "/pid", &started[0].to_string()]).await;
     copied.expect("nothing was copied").expect("no content")
 }
 
@@ -436,9 +500,8 @@ async fn client_hears_what_the_session_plays() {
 #[tokio::test]
 #[ignore = "needs the installed service and an account other than the current one"]
 async fn client_must_leave_when_another_user_takes_the_console() {
-    // A query for the own session prints it with this mark.
-    let sessions = Command::new("query").arg("session").output().unwrap();
-    let sessions = String::from_utf8_lossy(&sessions.stdout).into_owned();
+    // Marks the own session. `query session` starts the same program, but fails even when it worked.
+    let sessions = run("qwinsta", &[]).await;
     let own = sessions.lines().find(|line| line.starts_with('>')).unwrap();
     let id = own
         .split_whitespace()
@@ -447,11 +510,7 @@ async fn client_must_leave_when_another_user_takes_the_console() {
 
     let mut client = log_in().await;
     watch(&mut client, LOGIN).await;
-    let status = Command::new("tscon")
-        .args([id, "/dest:console"])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    run("tscon", &[id, "/dest:console"]).await;
     let end = timeout(Duration::from_secs(5), async {
         loop {
             if let Err(end) = client.read().await {
