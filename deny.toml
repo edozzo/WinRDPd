@@ -23,6 +23,8 @@ ignore = [
 
 [licenses]
 allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
+# Only the fuzz targets use it, and nobody receives them as a program. It contains LLVM code.
+exceptions = [{ crate = "libfuzzer-sys", allow = ["NCSA"] }]
 private = { ignore = true }
 # Experiments keep their dependencies in dev-dependencies.
 include-dev = true
