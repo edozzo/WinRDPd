@@ -24,6 +24,8 @@ These rules apply equally to Codex, Claude Code, Grok Build, any other agent and
 - Respect the local and domain policies of the operating system. Never weaken them for compatibility, and add no fallback that defeats a restriction of the administrator. For example, do not force NTLM, enable disabled TLS versions, ignore certificate errors or change Group Policy.
 - When a policy prevents something, fail with an error that tells the administrator what is wrong.
 - Valid credentials are not permission to connect. Treat authentication, logon rights and the authorization of WinRDPd as separate questions.
+- Windows decides about its own security: authentication of its accounts, password rules, account lockout, local and domain policies, logon rights, and how sessions are locked and unlocked. Follow its decisions, and do not build a second version of these or of any other suitable feature of Windows.
+- WinRDPd answers for what it adds: its connections and resources, and the consequences of its own actions, such as a desktop that it opened. When it cannot guarantee its own security conditions, it ends or refuses remote access.
 
 ### Independence and licensing
 
@@ -67,6 +69,9 @@ These rules apply equally to Codex, Claude Code, Grok Build, any other agent and
 
 - Before adding or upgrading a dependency, check that it is needed, its provenance, license, maintenance, known vulnerabilities, transitive dependencies and attack surface, and the alternatives in the project and in Windows. Report unresolved risks.
 - Avoid heavy dependencies for small features. Do not replace an established library for a sensitive task with code of your own.
+- Judge also how well a dependency can be replaced or maintained without its authors, and how far it ties the project to one supplier.
+- Security decisions of WinRDPd stay in its own code. The default of a dependency must never set a security policy unnoticed: choose it explicitly and test it.
+- A possible later replacement alone justifies no abstraction and no added complexity.
 
 ## Verification
 
