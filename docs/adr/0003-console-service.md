@@ -85,10 +85,20 @@ With NLA, a credential provider hands the credentials to the login screen. That 
 - A user cannot type the password of another user into the login screen and continue as that user: the client is then disconnected and must log in again.
 - Windows ignores Win+L from `SendInput`. Lock through Ctrl+Alt+Del.
 - Memory that held a password is not wiped in every place.
-- The desktop stays open if the service crashes or is killed before it locked it, or if every attempt fails. The log tells about the second case only. Windows starts a crashed service again, but the new one does not know the duty.
+- The desktop stays open if the service crashes or is killed before it locked it, or if every attempt fails. The log tells about the second case only. [ADR 0005](0005-failed-lock.md) discusses the failed attempts, and the [next section](#residual-risk-after-a-crash) the crash.
 - If Windows did not tell whether the desktop was open before the login, it is locked afterwards, even if somebody was using it.
-- When another user takes the console, the session of the first one goes to the background without a lock. Returning to it normally needs the password. That is not tested.
+- When another user takes the console, the session of the first one goes to the background without a lock. Whether the way back always asks for the password is [not tested](../windows-accounts.md#sessions-in-the-background).
 - Ctrl+Alt+Del needs the Windows policy `SoftwareSASGeneration`. Where it does not include services, the installer warns and changes nothing.
 - Whoever is at the physical screen sees everything the client does, but gets no sign that a client is connected. `winrdpd serve` has a window for that, the service has none.
 - Images pass through a pipe uncompressed. Shared memory would be faster, if measurements ever ask for it.
 - Switching to another user hides the desktop of the current one.
+
+## Residual risk after a crash
+
+**Accepted for a later milestone by the maintainer on 2026-12-28.** If the service crashes or is killed while a login from afar has the desktop open, nobody locks it. It stays open to whoever sits at the computer, until a user or a policy of Windows locks it. A restart of the computer ends the session and with it the risk.
+
+- The service control manager starts the service again after five seconds, but keeps no state for it. The new service does not know the duty and does not lock blindly, because a local user may be working there.
+- The log and the Application log show the restart, but not that a desktop may be open.
+- The [inactivity limit of Windows](0005-failed-lock.md#policies-that-apply) is the only known protection that does not depend on WinRDPd. The administrator decides about it.
+
+Before WinRDPd stores anything itself, use what Windows has. [Recovery actions](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_failure_actionsw) can restart a service or run a command, but as the account of the service. It cannot lock the desktop, because `LockWorkStation` needs a process of the user. A [volatile registry key](https://learn.microsoft.com/en-us/windows/win32/api/winreg/nf-winreg-regcreatekeyexw) looks like the smallest place for the duty: it survives a crash and disappears with a full shutdown, like the session. That is an idea and not a decision. A watchdog or a second service is not planned.
