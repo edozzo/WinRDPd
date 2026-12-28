@@ -59,25 +59,29 @@ impl AsyncWrite for Recorder {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     for (stage, name) in [(Stage::PreAuth, "pre_auth"), (Stage::PostAuth, "post_auth")] {
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let recorder = Recorder {
-            inner: client,
-            written: Arc::clone(&written),
-        };
-        let (_, connected) = tokio::join!(run(stage, server), connect(stage, recorder));
-        connected?;
-
+        let bytes = record(stage)?;
         let directory = format!("{}/seeds/{name}", env!("CARGO_MANIFEST_DIR"));
         std::fs::create_dir_all(&directory)?;
-        let bytes = written.lock().unwrap();
-        std::fs::write(format!("{directory}/ironrdp_client"), &*bytes)?;
+        std::fs::write(format!("{directory}/ironrdp_client"), &bytes)?;
         println!("{name}: {} bytes", bytes.len());
     }
     Ok(())
+}
+
+/// Everything that the client sends in one connection.
+#[tokio::main(flavor = "current_thread")]
+async fn record(stage: Stage) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Recorder {
+        inner: client,
+        written: Arc::clone(&written),
+    };
+    let (_, connected) = tokio::join!(run(stage, server), connect(stage, recorder));
+    connected?;
+    Ok(std::mem::take(&mut *written.lock().unwrap()))
 }
 
 /// Connects, then disconnects as soon as the session is active.
