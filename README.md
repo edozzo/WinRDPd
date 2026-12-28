@@ -86,6 +86,10 @@ This needs a nightly toolchain and the AddressSanitizer runtime of Visual Studio
 
 See the [decisions](docs/adr/0001-view-only-shadow-server.md), [technical assessment](docs/README.md), [roadmap](docs/roadmap.md), [remediation plan](docs/remediation.md), [compatibility](docs/compatibility.md), [accounts and policies](docs/windows-accounts.md), [architecture review](ARCHITECTURE-REVIEW.md), [threat model](docs/threat-model.md), [contribution guide](CONTRIBUTING.md) and [security policy](SECURITY.md).
 
+## Acknowledgements
+
+WinRDPd is built on top of [IronRDP](https://github.com/Devolutions/IronRDP), an open-source implementation of the Remote Desktop Protocol in Rust, developed and maintained by Devolutions and its contributors. We gratefully acknowledge their work and contribution to the open-source RDP ecosystem.
+
 ## License
 
 Licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
