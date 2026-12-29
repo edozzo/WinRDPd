@@ -1,6 +1,6 @@
 # ADR 0005: When the desktop cannot be locked
 
-- Status: **proposed. Nothing of it is implemented.** The maintainer did not approve an automatic disconnection of the session on 2026-12-28 and asked for this analysis first.
+- Status: **principle accepted by the maintainer on 2026-12-29.** Windows decides about security policies and sessions. WinRDPd adds no automatic disconnection, no watchdog and no replacement for a feature of Windows. The present behavior stays, so nothing had to be implemented. The [validation](#validation) at run time is open and must happen before the merge.
 - Date: 2026-12-28
 - Concerns: the duty to lock of [ADR 0003](0003-console-service.md#design)
 
@@ -33,13 +33,21 @@ A disconnection is therefore not a stronger lock. It removes the desktop from th
 - [Machine inactivity limit](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/security-policy-settings/interactive-logon-machine-inactivity-limit) makes Windows itself lock a session without input. It works without WinRDPd, so it should also help after a failed lock or a crash. That was not tried here. By its documentation it needs an active screen saver.
 - The time limit for [disconnected sessions](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-admx-terminalserver) can end a session and its programs. The text excludes the console. What it does to a former console session while TermService is stopped is unknown.
 
-## Proposal
+## Decision
 
 1. **Keep the present behavior**: repeated attempts within a limit, then an event. No disconnection and no logoff.
-2. **Recommend the inactivity limit of Windows** to administrators as a second line of defense. WinRDPd never sets it.
+2. **Recommend the inactivity limit of Windows** to administrators as a second line of defense. WinRDPd never sets it. **It is no equivalent of an immediate lock**: until the limit has passed, whoever sits at the computer can use the desktop, and every input starts the time again.
 3. **Find out whether the case exists.** No failed lock was ever seen on a real desktop. With the maintainer present, try the policy above and a session in which no program can start.
-4. **Refuse access that is known to end badly.** If step 3 shows that a policy prevents the lock, refuse a remote login that would open a locked desktop, with an error that names the policy. This follows the principle that WinRDPd ends or refuses remote access when it cannot guarantee its own conditions. It also leaves the policy alone.
-5. **Decide about a disconnection only afterwards.** If a failure remains that step 4 cannot foresee, offer the disconnection as a choice of the administrator, off by default. Before that, tests must show that the way back asks for the password, and what happens to running programs.
+4. **Refuse access that is known to end badly.** If step 3 shows that a policy prevents the lock, the proposal is to refuse a remote login that would open a locked desktop, with an error that names the policy. This needs its own approval once the results are known. This follows the principle that WinRDPd ends or refuses remote access when it cannot guarantee its own conditions. It also leaves the policy alone.
+
+An earlier version proposed to offer the disconnection later as a choice of the administrator. The maintainer's decision excludes an automatic one, so that step is gone.
+
+## Residual risk
+
+- **A lock that fails for 30 seconds leaves the desktop open** to whoever sits at the computer, with the rights of the user who logged in from afar. WinRDPd opened it, reports an event, and does nothing more. Nobody gets remote access through this.
+- If a policy prevents the lock, this happens after **every** remote login that opened a locked desktop. Until step 3 is done, nobody knows whether that is possible.
+- An event helps only if somebody reads it.
+- Physical access to the computer is needed. Where strangers can reach the screen or a virtual console, use WinRDPd only after the validation.
 
 ## Alternatives
 
@@ -52,4 +60,4 @@ A disconnection is therefore not a stronger lock. It removes the desktop from th
 
 ## Validation
 
-Steps 3 to 5 need an installed service, a test account and approval by the [procedure for manual tests](../manual-tests.md).
+Step 3, and step 4 if it is approved, need an installed service, a test account and approval by the [procedure for manual tests](../manual-tests.md).

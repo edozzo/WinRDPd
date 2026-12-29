@@ -2,7 +2,7 @@
 
 Status: 2026-12-28. Two independent reviews, by Codex and Grok, examined commit `21c2198` and reported 40 findings. Claude, who wrote part of the code, judged them. This page keeps the results. The reports themselves are working files and not part of the repository.
 
-**All lots are implemented on the branch `m4-capture-lock`**, except the points that the table calls open. The maintainer asked for this on 2026-12-27. "Live test open" means that automatic tests pass, but the case of the finding was not tried on an installed service. The nine live tests passed on 2026-12-27 (see the [roadmap](roadmap.md)), but they cover normal use and not these cases. A check of every entry against the code on 2026-12-28 found five that claimed too much: WRDP-015, WRDP-018, WRDP-019, WRDP-022 and GROK-012. The table shows the corrected state.
+**All lots are implemented on the branch `m4-capture-lock`**, except the points that the table calls open. The maintainer asked for this on 2026-12-27. "Live test open" means that automatic tests pass, but the case of the finding was not tried on an installed service. The nine live tests passed on 2026-12-27 (see the [roadmap](roadmap.md)), but they cover normal use and not these cases. A check of every entry against the code on 2026-12-28 found five that claimed too much: WRDP-015, WRDP-018, WRDP-019, WRDP-022 and GROK-012. The table shows the corrected state, with later changes.
 
 Results: **C** confirmed, **P** confirmed in part, **D** duplicate, **B** by design, **I** insufficient evidence, **F** false positive, **R** needs a test at run time. Priorities are those after the assessment, P1 the highest.
 
@@ -39,7 +39,7 @@ This differs from the order in the brief only in one point: lots 2 and 3 are ind
 | WRDP-012 | Codex | P2 | C | **Corrected**, live test open | Closing the window can skip the release of keys | — | Release before the end, within a limit | 6 |
 | WRDP-013 | Codex | P3 | C | **Corrected** | The block lasts less than the promised ten minutes | — | Failures at a distance | 4 |
 | WRDP-014 | Codex | P2 | C | **Corrected**, live test open | The service reports `RUNNING` before it listens | — | Port in use, damaged identity | 6 |
-| WRDP-015 | Codex | P2 | C | **Corrected** on 2026-12-28, live test open | A failed update can mix versions. The first correction restored the files but not the mode, so the old version could return without NLA. | — | Failure in each step, also of the way back, with a fake service | 6 |
+| WRDP-015 | Codex | P2 | C | **Corrected** on 2026-12-28, live test and [one decision](#decisions-for-the-maintainer) open | A failed update can mix versions. The first correction restored the files but not the mode, so the old version could return without NLA. | — | Failure in each step, also of the way back, with a fake service | 6 |
 | WRDP-016 | Codex | P3 | B | **Corrected** | The directory is reserved. New: a link **in place of** the directory is followed, see below. | — | Link inside, link as directory, wrong path | 6 |
 | WRDP-017 | Codex | P3 | I | **Corrected** | No proof that padding bytes are uninitialized. A slice per row ends the question. | — | Existing tests of padding | 8 |
 | WRDP-018 | Codex | P2 | C | **Corrected** on 2026-12-28. Before, the guide did not say to stop when the thumbprint differs. | The suggested firewall rule has no address limit. No word on checking the certificate. | — | Review of the text | 2 |
@@ -58,7 +58,7 @@ This differs from the order in the brief only in one point: lots 2 and 3 are ind
 | GROK-009 | Grok | P2 | C | **Corrected** | Credentials can arrive after `UnAdvise` | — | Revocation while reading | 4 |
 | GROK-010 | Grok | P3 | P | Open, not measured | Windows calls without a time limit in the supervisor. No endless wait seen. | Measurement first | Log of slow calls | 8 |
 | GROK-011 | Grok | P3 | I | No change without evidence | No graphics adapter known where it matters | — | — | — |
-| GROK-012 | Grok | P2 | C | **Corrected in part** | Tests lack error paths. Still missing: a valid account without authorization that the service refuses. It was seen once by hand (M9), and no automatic test covers it. | Each correction | Expiry in the library: done. Unauthorized account: open | 1, 4 |
+| GROK-012 | Grok | P2 | C | **Corrected** on 2026-12-29, live test open | Tests lack error paths | Each correction | Expiry in the library: done. [Valid account without authorization](#valid-account-without-authorization): done with a real token, not with a second account on an installed service | 1, 4 |
 | GROK-013 | Grok | P3 | C | **Corrected** | `docs/README.md` describes an early state | — | Review of the text | 8 |
 | GROK-014 | Grok | P3 | C | Open, no harm known | `Stat` reports zero for an unknown size | — | Copy with Explorer | 8 |
 | GROK-015 | Grok | P3 | C | **Corrected** | The number of actions is not checked when reading, the bytes are | — | Message with 257 actions | 8 |
@@ -87,6 +87,19 @@ A-1 is an observation of Claude, not one of the 40: beyond 64 unanswered paste r
 | 6 | Named pipes to processes in other sessions, release of keys at every end, `RUNNING` only once clients can connect, a failed update brings back both files, and since 2026-12-28 the mode and the kind of start too | A start that fails for 20 seconds ends the service with an error |
 | 7 | Restart after a crash by Windows, events in the Application log, denied remote logon, process mitigations for the network process | **After a crash the service does not know its duty to lock.** It does not lock blindly. |
 | 8 | Small corrections | — |
+
+## Valid account without authorization
+
+The right password of an account that is neither an administrator nor a member of Remote Desktop Users must not let anybody in. These tests need no second account and change nothing on the computer:
+
+| Boundary | Test |
+| --- | --- |
+| Windows decides about the groups | A copy of the token of the test process in which both groups count no more. The same user passes with them and fails without. |
+| The service decides about the login | A password check that succeeds and returns that token. The login is refused, counts as a failure, and blocks the address after five. Then Windows is not even asked. |
+| The answer reaches the network process | A late answer to an earlier login that was admitted does not admit this one |
+| IronRDP gets the decision after NLA | Refused, and not counted twice |
+
+Still open, with the maintainer present: a real second account on the installed service, with and without NLA, whose refusal must also leave the console as it was. The denial by policy (`SeDenyRemoteInteractiveLogonRight`) was not tried with an account that has it.
 
 ## Evidence gathered on 2026-12-27
 
@@ -125,12 +138,12 @@ The directory below Program Files belongs to the program alone, by decision of t
 
 Decided on 2026-12-28:
 
-- **Failed lock.** No automatic disconnection for now. [ADR 0005](adr/0005-failed-lock.md) is a proposal and needs a decision.
+- **Failed lock.** No automatic disconnection. Accepted on 2026-12-29 in [ADR 0005](adr/0005-failed-lock.md), which also names the residual risk. The test at run time must happen before the merge.
 - **Crash of the service.** Remembering the duty to lock waits for a later milestone. The [residual risk](adr/0003-console-service.md#residual-risk-after-a-crash) is documented.
 - **Session in the background (GROK-006).** Windows decides about the way back. The risk is accepted or refused only after [live tests](windows-accounts.md#sessions-in-the-background).
 - **CI.** Fixed Rust version, tests in release mode, check of the fuzz dependencies: approved and done.
 
 Open:
 
-1. The proposal of [ADR 0005](adr/0005-failed-lock.md#proposal).
+1. **Disabled service.** `install` enables a service that was disabled and starts one that was stopped. It cannot tell the decision of an administrator from a rollback of its own that failed. An update should respect the first and repair the second. The maintainer asked on 2026-12-29 for a proposal before any change.
 2. The remaining questions of [ADR 0004](adr/0004-central-attempt-limit.md#questions-for-the-maintainer).
