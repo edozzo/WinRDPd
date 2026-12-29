@@ -741,6 +741,31 @@ mod tests {
         assert_eq!(answer, Ok(false));
     }
 
+    #[tokio::test]
+    async fn only_the_answer_to_the_last_login_counts() {
+        let (_service, output) = pipe().unwrap();
+        let (answer, answers) = mpsc::channel(2);
+        let accounts = ServiceAccounts {
+            output: Arc::new(Outbox::new(output, WAITING_ORDERS)),
+            answers: AsyncMutex::new((6, answers)),
+            welcomes: Mutex::new((0, sync_mpsc::channel().1)),
+        };
+        let credentials = Credentials {
+            username: "user".to_owned(),
+            password: "not a real password".to_owned(),
+            domain: None,
+        };
+        // Somebody who left before was admitted. The account of this client is not.
+        answer.send((6, true)).await.unwrap();
+        answer.send((7, false)).await.unwrap();
+        assert!(!accounts.admit(&credentials).await);
+        answer.send((8, true)).await.unwrap();
+        assert!(accounts.admit(&credentials).await);
+        // Without a service nobody gets in.
+        drop(answer);
+        assert!(!accounts.admit(&credentials).await);
+    }
+
     #[test]
     fn only_the_answer_to_the_last_client_counts() {
         let (service, output) = pipe().unwrap();

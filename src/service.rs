@@ -313,7 +313,7 @@ fn serve(
                     password,
                     domain: Some(domain),
                 };
-                let result = admit(&credentials, door)
+                let result = admit(&credentials, door, account::verify)
                     .and_then(|account| Entry::new(&account, credentials, relock));
                 if let Err(error) = &result {
                     log(&format!("login refused: {error}"));
@@ -363,13 +363,17 @@ fn report_block(door: &mut Door) {
     }
 }
 
-/// Lets Windows check the password, and decides whether the account may connect.
-fn admit(credentials: &Credentials, door: &mut Door) -> Result<Account, Box<dyn Error>> {
+/// Lets Windows check the password with `verify`, and decides whether the account may connect.
+fn admit(
+    credentials: &Credentials,
+    door: &mut Door,
+    verify: impl FnOnce(&Credentials) -> windows::core::Result<Account>,
+) -> Result<Account, Box<dyn Error>> {
     let domain = credentials.domain.as_deref().unwrap_or_default();
     if !door.may_try(domain, &credentials.username, Instant::now()) {
         return Err("too many failed logins from this address".into());
     }
-    let account = account::verify(credentials)?;
+    let account = verify(credentials)?;
     if !account.may_connect()? {
         return Err("the account is neither an administrator nor a remote desktop user".into());
     }
@@ -635,6 +639,37 @@ mod tests {
         fn has_ended_within(&self, _time: Duration) -> bool {
             !self.0.get()
         }
+    }
+
+    #[test]
+    fn valid_account_without_authorization_is_refused_and_counts_as_a_failure() {
+        let credentials = Credentials {
+            username: "somebody".to_owned(),
+            password: "not a real password".to_owned(),
+            domain: None,
+        };
+        let client = std::net::IpAddr::from([192, 0, 2, 1]);
+        let mut door = Door::default();
+        assert!(door.arrived(client, Instant::now()));
+        let checks = Cell::new(0);
+        let try_once = |door: &mut Door| {
+            let result = admit(&credentials, door, |_| {
+                checks.set(checks.get() + 1);
+                Ok(Account::for_test(false))
+            });
+            result.err().unwrap().to_string()
+        };
+        // Otherwise a valid account without rights could be used to try passwords without end.
+        for _ in 0..5 {
+            assert_eq!(door.newly_blocked(Instant::now()), None);
+            let error = try_once(&mut door);
+            assert!(error.contains("neither an administrator"), "{error}");
+        }
+        assert_eq!(door.newly_blocked(Instant::now()), Some(client));
+        assert!(try_once(&mut door).contains("too many failed logins"));
+        // Windows was not even asked again.
+        assert_eq!(checks.get(), 5);
+        assert!(!door.arrived(client, Instant::now()));
     }
 
     #[test]

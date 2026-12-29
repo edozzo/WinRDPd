@@ -767,6 +767,34 @@ impl Accounts for OnePassword {
     }
 }
 
+/// With NLA, Windows already accepted the password when the accounts are asked.
+#[tokio::test]
+async fn account_that_is_not_admitted_is_rejected_after_nla() {
+    let asked = Arc::new(AtomicBool::new(false));
+    let accounts = Arc::new(OnePassword::default());
+    accounts.arrived(SocketAddr::from(([192, 0, 2, 1], 50000)));
+    let validator = Validator {
+        accounts,
+        asked: Arc::clone(&asked),
+    };
+    let decide = async |password: &str, origin| {
+        let credentials = Credentials {
+            username: "anna".to_owned(),
+            password: password.to_owned(),
+            domain: None,
+        };
+        let decision = validator.validate_received(&credentials, origin).await;
+        matches!(decision, Ok(CredentialDecision::Accept))
+    };
+    // What a client says without NLA is never even looked at.
+    assert!(!decide("right", CredentialOrigin::ClientInfo).await);
+    assert!(!asked.load(Ordering::Relaxed));
+    assert!(!decide("refused", CredentialOrigin::CredSspDelegated).await);
+    // So the end of the connection does not count as a second failure.
+    assert!(asked.load(Ordering::Relaxed));
+    assert!(decide("right", CredentialOrigin::CredSspDelegated).await);
+}
+
 async fn with_form(scenario: impl AsyncFnOnce(Lab)) {
     with_login(
         Login::Form(Arc::new(OnePassword::default())),

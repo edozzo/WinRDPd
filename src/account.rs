@@ -71,6 +71,47 @@ impl Account {
         Self(token)
     }
 
+    /// The account that runs the tests: a real token of Windows, and no password is needed. Without
+    /// its rights, neither of the groups that may connect counts any more, as for a user who is in none
+    /// of them. Only the copy changes.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "not every program that shares this file needs it")]
+    pub fn for_test(with_rights: bool) -> Self {
+        use windows::Win32::Security::{
+            CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, DuplicateToken,
+            SID_AND_ATTRIBUTES, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut groups = [WinBuiltinAdministratorsSid, WinBuiltinRemoteDesktopUsersSid]
+            .map(|group| well_known(group).unwrap());
+        let disabled = groups.each_mut().map(|group| SID_AND_ATTRIBUTES {
+            Sid: PSID(group.as_mut_ptr().cast()),
+            Attributes: 0,
+        });
+        let disabled = if with_rights { &[][..] } else { &disabled };
+        let (mut own, mut restricted, mut token) = Default::default();
+        // SAFETY: the out pointers are live locals, and the groups outlive the calls. Each handle is
+        // open after its successful call and gets a single owner.
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own).unwrap();
+            let own = Owned::new(own);
+            CreateRestrictedToken(
+                *own,
+                CREATE_RESTRICTED_TOKEN_FLAGS(0),
+                Some(disabled),
+                None,
+                None,
+                &mut restricted,
+            )
+            .unwrap();
+            let restricted = Owned::new(restricted);
+            // Like the token of a network logon.
+            DuplicateToken(*restricted, SecurityImpersonation, &mut token).unwrap();
+            Self(Owned::new(token))
+        }
+    }
+
     pub fn token(&self) -> HANDLE {
         *self.0
     }
@@ -92,18 +133,25 @@ impl Account {
     }
 
     fn is_member(&self, group: WELL_KNOWN_SID_TYPE) -> Result<bool> {
-        // Elements of u32 satisfy the alignment of a SID.
-        let mut buffer = [0_u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u32>())];
-        let mut size = size_of_val(&buffer) as u32;
-        let sid = PSID(buffer.as_mut_ptr().cast());
-        // SAFETY: the buffer has the maximum size of a SID, and the size is a live local.
-        unsafe { CreateWellKnownSid(group, None, Some(sid), &mut size) }?;
-        self.has(sid)
+        let mut group = well_known(group)?;
+        self.has(PSID(group.as_mut_ptr().cast()))
     }
 
     pub fn sid(&self) -> Result<Sid> {
         Sid::of_token(&self.0)
     }
+}
+
+/// Elements of u32 satisfy the alignment of a SID.
+type SidBuffer = [u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u32>())];
+
+fn well_known(group: WELL_KNOWN_SID_TYPE) -> Result<SidBuffer> {
+    let mut buffer = SidBuffer::default();
+    let mut size = size_of_val(&buffer) as u32;
+    let sid = PSID(buffer.as_mut_ptr().cast());
+    // SAFETY: the buffer has the maximum size of a SID, and the size is a live local.
+    unsafe { CreateWellKnownSid(group, None, Some(sid), &mut size) }?;
+    Ok(buffer)
 }
 
 /// Binary form of a security identifier. Equal bytes mean equal SIDs.
@@ -204,6 +252,16 @@ mod tests {
     #[test]
     fn unknown_account_is_not_verified() {
         assert!(verify(&credentials("winrdpd-no-such-user")).is_err());
+    }
+
+    /// Needs an administrator, like the service.
+    #[test]
+    fn only_members_of_the_two_groups_may_connect() {
+        let (member, other) = (Account::for_test(true), Account::for_test(false));
+        // The same user, so only the groups make the difference.
+        assert_eq!(member.sid().unwrap(), other.sid().unwrap());
+        assert_eq!(member.may_connect(), Ok(true));
+        assert_eq!(other.may_connect(), Ok(false));
     }
 
     #[test]
