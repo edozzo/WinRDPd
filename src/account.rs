@@ -210,7 +210,10 @@ mod tests {
     fn identifiers_have_a_text() {
         let system = Sid(vec![1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
         assert_eq!(system.text().unwrap(), "S-1-5-18");
-        assert!(Sid::for_test(1).text().is_err());
+        // Complete, because Windows reads as many bytes as the second one announces. Only the revision
+        // is wrong.
+        let unknown = Sid(vec![0, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]);
+        assert!(unknown.text().is_err());
     }
 
     #[test]
