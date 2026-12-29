@@ -15,25 +15,33 @@ undocumented_unsafe_blocks = "warn"
 unwrap_used = "warn"
 
 [dependencies]
-
-# Experiments only. The winrdpd binary links none of these.
-[dev-dependencies]
 async-trait = "0.1"
-bytes = "1"
 getrandom = "0.3"
-ironrdp-connector = "0.14"
-ironrdp-graphics = "0.12"
+ironrdp-cliprdr = "0.10"
+ironrdp-core = "0.3"
+ironrdp-displaycontrol = "0.12"
 ironrdp-pdu = "0.12"
+ironrdp-rdpsnd = "0.12"
 ironrdp-server = { version = "0.15", default-features = false, features = ["rustls-aws-lc-rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+
+# Tests and experiments only.
+[dev-dependencies]
+bytes = "1"
+ironrdp-connector = "0.14"
+ironrdp-dvc = "0.11"
+ironrdp-graphics = "0.12"
 ironrdp-session = "0.15"
 ironrdp-tls = { version = "0.3.2", features = ["rustls-aws-lc-rs"] }
 ironrdp-tokio = { version = "0.14", features = ["reqwest"] }
-rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 sha2 = "0.11"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "test-util", "time"] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[target.'cfg(windows)'.dependencies]
+# The macros of `windows` name this crate, which it uses anyway.
+windows-core = "0.62.2"
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -41,9 +49,44 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_EventLog",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Shutdown",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Windows loads this library into the login screen.
+[lib]
+name = "winrdpd_login"
+path = "src/login/lib.rs"
+crate-type = ["cdylib"]
+doctest = false
 
 [[example]]
 name = "dxgi_probe"
@@ -52,3 +95,8 @@ test = true
 [[example]]
 name = "synthetic_server"
 test = true
+
+# A client that sends data too early trips a debug assertion here and stops the server.
+# Release builds discard that data, so development builds must behave the same way.
+[profile.dev.package.ironrdp-async]
+debug-assertions = false

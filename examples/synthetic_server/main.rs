@@ -8,6 +8,9 @@
 //! By default it prints a disposable login. With `--windows-account` it admits only the
 //! Windows account that runs it.
 
+#[path = "../../src/account.rs"]
+#[allow(dead_code, reason = "the service uses the rest")]
+mod account;
 mod display;
 #[cfg(test)]
 mod e2e;
@@ -18,7 +21,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use server::Authentication;
-use windows_auth::{Sid, SingleAccountPolicy};
+use windows_auth::SingleAccountPolicy;
 
 /// Differs from 3389 so that it cannot conflict with the Microsoft listener.
 const PORT: u16 = 3390;
@@ -37,7 +40,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some("--windows-account") => {
             println!("log in with the Windows account that runs this server");
             Authentication::Windows(Arc::new(SingleAccountPolicy {
-                allowed: Sid::of_current_user()?,
+                allowed: windows_auth::current_user()?,
             }))
         }
         Some(argument) => return Err(format!("unknown argument: {argument}").into()),

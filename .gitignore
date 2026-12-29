@@ -9,3 +9,4 @@
 *.pem
 *.der
 *.dmp
+/upstream-issues.md
